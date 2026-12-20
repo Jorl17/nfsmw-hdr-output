@@ -1315,7 +1315,250 @@ void step(const char *id, float value, const float *steps, int count) {
     menu::set(id, text);
 }
 
+/* Draw capture, for finding which draw call of the game gives a pixel a wrong value. The capture key (F6) records
+ * the next frame: after every draw call into the game's scene, its multisampled render target or the back buffer, we
+ * read five pixels (the centre of the screen and four points a tenth of the screen around it) and log each draw that
+ * changes one of them, with the new value and the draw's state: blend, alpha test, colour write, shaders, the
+ * textures of stages 0 to 3 and the pixel shader constants c0 to c7. Each pixel and vertex shader involved is saved
+ * as a file of its bytecode in scripts\HdrCapture, to be disassembled afterwards. Reading back each draw stalls the
+ * frame, once. */
+namespace capture {
+typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
+typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT,
+                                                             const void *, UINT);
+enum { VT_DRAW_PRIMITIVE = 81, VT_DRAW_INDEXED_PRIMITIVE = 82, VT_DRAW_PRIMITIVE_UP = 83, VT_DRAW_INDEXED_PRIMITIVE_UP = 84 };
+DrawPrimitiveFn g_draw;
+DrawIndexedPrimitiveFn g_draw_indexed;
+DrawPrimitiveUPFn g_draw_up;
+DrawIndexedPrimitiveUPFn g_draw_indexed_up;
+
+bool g_requested = false, g_active = false;
+FILE *g_file = nullptr;
+int g_draws = 0, g_lines = 0;
+const int kPoints = 5;
+const float kPointX[kPoints] = {0.5f, 0.4f, 0.6f, 0.5f, 0.5f}, kPointY[kPoints] = {0.5f, 0.5f, 0.5f, 0.4f, 0.6f};
+struct Last {
+    IDirect3DSurface9 *target;
+    float value[kPoints][4];
+    bool seen[kPoints];
+};
+Last g_last[4];
+void *g_saved_shaders[64];
+int g_saved_count = 0;
+IDirect3DSurface9 *g_one[2] = {}, *g_sys[2] = {}; // 1x1 render target and system memory copy: [0] 16-bit float, [1] 8-bit
+
+/* The value of one pixel of a render target, through a 1x1 copy. */
+bool read_pixel(IDirect3DDevice9 *dev, IDirect3DSurface9 *target, const D3DSURFACE_DESC &d, UINT x, UINT y, float out[4]) {
+    int kind = d.Format == D3DFMT_A16B16G16R16F ? 0 : (d.Format == D3DFMT_A8R8G8B8 || d.Format == D3DFMT_X8R8G8B8) ? 1 : -1;
+    if (kind < 0) return false;
+    D3DFORMAT format = kind == 0 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
+    if (!g_one[kind] && FAILED(dev->CreateRenderTarget(1, 1, format, D3DMULTISAMPLE_NONE, 0, FALSE, &g_one[kind], nullptr))) return false;
+    if (!g_sys[kind] && FAILED(dev->CreateOffscreenPlainSurface(1, 1, format, D3DPOOL_SYSTEMMEM, &g_sys[kind], nullptr))) return false;
+    RECT r = {(LONG)x, (LONG)y, (LONG)x + 1, (LONG)y + 1};
+    if (FAILED(dev->StretchRect(target, &r, g_one[kind], nullptr, D3DTEXF_NONE)) || FAILED(dev->GetRenderTargetData(g_one[kind], g_sys[kind])))
+        return false;
+    D3DLOCKED_RECT lr;
+    if (FAILED(g_sys[kind]->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return false;
+    if (kind == 0) {
+        const unsigned short *h = (const unsigned short *)lr.pBits;
+        for (int i = 0; i < 4; i++) out[i] = half_to_float(h[i]);
+    } else {
+        const unsigned char *b = (const unsigned char *)lr.pBits; // B G R A
+        out[0] = b[2] / 255.0f, out[1] = b[1] / 255.0f, out[2] = b[0] / 255.0f, out[3] = b[3] / 255.0f;
+    }
+    g_sys[kind]->UnlockRect();
+    return true;
+}
+
+/* Saves the bytecode of a shader once, as scripts\HdrCapture\<ps|vs>_<pointer>.bin. */
+void save_shader(void *shader, bool pixel) {
+    if (!shader) return;
+    for (int i = 0; i < g_saved_count; i++)
+        if (g_saved_shaders[i] == shader) return;
+    if (g_saved_count < 64) g_saved_shaders[g_saved_count++] = shader;
+    UINT size = 0;
+    HRESULT hr = pixel ? ((IDirect3DPixelShader9 *)shader)->GetFunction(nullptr, &size) : ((IDirect3DVertexShader9 *)shader)->GetFunction(nullptr, &size);
+    if (FAILED(hr) || !size) return;
+    void *code = std::malloc(size);
+    hr = pixel ? ((IDirect3DPixelShader9 *)shader)->GetFunction(code, &size) : ((IDirect3DVertexShader9 *)shader)->GetFunction(code, &size);
+    char path[MAX_PATH];
+    std::snprintf(path, sizeof path, "%sHdrCapture", g_dir);
+    CreateDirectoryA(path, nullptr);
+    std::snprintf(path, sizeof path, "%sHdrCapture\\%s_%p.bin", g_dir, pixel ? "ps" : "vs", shader);
+    if (SUCCEEDED(hr))
+        if (FILE *f = std::fopen(path, "wb")) std::fwrite(code, 1, size, f), std::fclose(f);
+    std::free(code);
+}
+
+const char *target_name(IDirect3DDevice9 *dev, IDirect3DSurface9 *target) {
+    if (target == mw::scene_surface()) return "scene";
+    if (target == *(IDirect3DSurface9 *volatile *)0x0093E7B8) return "scene MSAA";
+    IDirect3DSurface9 *back = nullptr;
+    bool is_back = SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) && back == target;
+    release(back);
+    return is_back ? "back buffer" : nullptr;
+}
+
+/* After a draw: log it when it changed one of the five pixels. */
+void after_draw(IDirect3DDevice9 *dev, const char *call, UINT count) {
+    if (!g_active || !g_file) return;
+    g_draws++;
+    IDirect3DSurface9 *target = nullptr;
+    if (FAILED(dev->GetRenderTarget(0, &target)) || !target) return;
+    const char *name = target_name(dev, target);
+    D3DSURFACE_DESC d;
+    target->GetDesc(&d);
+    Last *last = nullptr;
+    for (Last &l : g_last)
+        if (l.target == target || (!l.target && !last)) last = &l;
+    if (!name || !last || g_lines > 3000) return release(target);
+    last->target = target;
+    char changed[512] = "";
+    int n = 0;
+    for (int p = 0; p < kPoints; p++) {
+        float v[4];
+        if (!read_pixel(dev, target, d, (UINT)(d.Width * kPointX[p]), (UINT)(d.Height * kPointY[p]), v)) {
+            static int told = 0;
+            if (told++ < 5) std::fprintf(g_file, "draw %d: could not read %s (%ux%u format %d, multisample %d)\n", g_draws, name, d.Width, d.Height,
+                                         (int)d.Format, (int)d.MultiSampleType);
+            continue;
+        }
+        bool differs = !last->seen[p];
+        for (int i = 0; i < 4; i++) differs |= std::fabs(v[i] - last->value[p][i]) > 1e-4f;
+        if (!differs) continue;
+        n += std::snprintf(changed + n, sizeof changed - n, " p%d %s(%.4f %.4f %.4f a%.3f)", p, last->seen[p] ? "" : "first ", v[0], v[1], v[2], v[3]);
+        std::memcpy(last->value[p], v, sizeof v);
+        last->seen[p] = true;
+    }
+    if (n) {
+        DWORD blend, src, dst, op, sep, atest, aref, afunc, cwrite, srgb, z, zwrite;
+        dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+        dev->GetRenderState(D3DRS_SRCBLEND, &src);
+        dev->GetRenderState(D3DRS_DESTBLEND, &dst);
+        dev->GetRenderState(D3DRS_BLENDOP, &op);
+        dev->GetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, &sep);
+        dev->GetRenderState(D3DRS_ALPHATESTENABLE, &atest);
+        dev->GetRenderState(D3DRS_ALPHAREF, &aref);
+        dev->GetRenderState(D3DRS_ALPHAFUNC, &afunc);
+        dev->GetRenderState(D3DRS_COLORWRITEENABLE, &cwrite);
+        dev->GetRenderState(D3DRS_SRGBWRITEENABLE, &srgb);
+        dev->GetRenderState(D3DRS_ZENABLE, &z);
+        dev->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite);
+        IDirect3DPixelShader9 *ps = nullptr;
+        IDirect3DVertexShader9 *vs = nullptr;
+        dev->GetPixelShader(&ps);
+        dev->GetVertexShader(&vs);
+        save_shader(ps, true);
+        save_shader(vs, false);
+        char textures[256] = "";
+        int t = 0;
+        for (DWORD stage = 0; stage < 4; stage++) {
+            IDirect3DBaseTexture9 *base = nullptr;
+            IDirect3DTexture9 *tex = nullptr;
+            D3DSURFACE_DESC td = {};
+            if (SUCCEEDED(dev->GetTexture(stage, &base)) && base && SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&tex)))
+                tex->GetLevelDesc(0, &td);
+            t += std::snprintf(textures + t, sizeof textures - t, " t%lu=%p(%ux%u f%d)", (unsigned long)stage, (void *)base, td.Width, td.Height,
+                               (int)td.Format);
+            release(tex);
+            release(base);
+        }
+        float c[8][4] = {};
+        if (ps) dev->GetPixelShaderConstantF(0, &c[0][0], 8);
+        std::fprintf(g_file, "draw %d %s(%u) into %s:%s\n  blend %lu src %lu dst %lu op %lu separate %lu, alpha test %lu ref %lu func %lu, "
+                             "colour write %lX, sRGB write %lu, z %lu write %lu, ps %p vs %p,%s\n",
+                     g_draws, call, count, name, changed, blend, src, dst, op, sep, atest, aref, afunc, cwrite, srgb, z, zwrite, (void *)ps, (void *)vs,
+                     textures);
+        std::fprintf(g_file, "  ps c0-c7:");
+        for (int i = 0; i < 8; i++) std::fprintf(g_file, " (%.3f %.3f %.3f %.3f)", c[i][0], c[i][1], c[i][2], c[i][3]);
+        std::fputc('\n', g_file);
+        g_lines += 3;
+        release(ps);
+        release(vs);
+    }
+    release(target);
+}
+
+HRESULT STDMETHODCALLTYPE draw_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT start, UINT count) {
+    HRESULT hr = g_draw(dev, type, start, count);
+    after_draw(dev, "DrawPrimitive", count);
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE draw_indexed_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, INT base, UINT min, UINT vertices, UINT start, UINT count) {
+    HRESULT hr = g_draw_indexed(dev, type, base, min, vertices, start, count);
+    after_draw(dev, "DrawIndexedPrimitive", count);
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE draw_up_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride) {
+    HRESULT hr = g_draw_up(dev, type, count, data, stride);
+    after_draw(dev, "DrawPrimitiveUP", count);
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE draw_indexed_up_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT min, UINT vertices, UINT count, const void *indices,
+                                               D3DFORMAT format, const void *data, UINT stride) {
+    HRESULT hr = g_draw_indexed_up(dev, type, min, vertices, count, indices, format, data, stride);
+    after_draw(dev, "DrawIndexedPrimitiveUP", count);
+    return hr;
+}
+
+void patch(void **vt, int index, void *hook, void **original) {
+    if (vt[index] == hook) return;
+    *original = vt[index];
+    DWORD old;
+    VirtualProtect(&vt[index], sizeof(void *), PAGE_READWRITE, &old);
+    vt[index] = hook;
+    VirtualProtect(&vt[index], sizeof(void *), old, &old);
+}
+
+void install(IDirect3DDevice9 *dev) {
+    void **vt = *(void ***)dev;
+    patch(vt, VT_DRAW_PRIMITIVE, (void *)draw_hook, (void **)&g_draw);
+    patch(vt, VT_DRAW_INDEXED_PRIMITIVE, (void *)draw_indexed_hook, (void **)&g_draw_indexed);
+    patch(vt, VT_DRAW_PRIMITIVE_UP, (void *)draw_up_hook, (void **)&g_draw_up);
+    patch(vt, VT_DRAW_INDEXED_PRIMITIVE_UP, (void *)draw_indexed_up_hook, (void **)&g_draw_indexed_up);
+}
+
+/* At each Present: end a capture that ran during the frame, and start one when the key asked for it. */
+void on_present(IDirect3DDevice9 *dev) {
+    if (g_active) {
+        g_active = false;
+        if (g_file) {
+            std::fprintf(g_file, "End of the frame: %d draw calls.\n", g_draws);
+            std::fclose(g_file);
+            g_file = nullptr;
+        }
+        for (int i = 0; i < 2; i++) release(g_one[i]), release(g_sys[i]);
+        log_line("Capture: %d draw calls recorded in AppRecipes.HdrOutput.NFSMW.capture.log, shaders in HdrCapture.", g_draws);
+        show_label("HDR capture done");
+    }
+    if (!g_requested) return;
+    g_requested = false;
+    char path[MAX_PATH];
+    std::snprintf(path, sizeof path, "%sAppRecipes.HdrOutput.NFSMW.capture.log", g_dir);
+    g_file = std::fopen(path, "w");
+    if (!g_file) return log_line("Capture: could not create %s.", path);
+    D3DSURFACE_DESC sd = {};
+    if (IDirect3DSurface9 *scene = mw::scene_surface()) scene->GetDesc(&sd);
+    std::fprintf(g_file, "Capture of one frame. Points p0 to p4 at (x, y) of the render target: (0.5 0.5) (0.4 0.5) (0.6 0.5) (0.5 0.4) (0.5 0.6).\n"
+                         "Scene format %d, scene drawing %d, bloom %d, visual treatment %d, FSAA level %d, mode %d.\n",
+                 (int)sd.Format, mw::read_int(mw::kSceneEnabled), mw::read_int(mw::kOverBright), mw::read_int(mw::kVisualTreatment),
+                 mw::read_int(mw::kFSAALevel), g_settings.mode);
+    std::memset(g_last, 0, sizeof g_last);
+    g_draws = g_lines = 0;
+    g_active = true;
+    (void)dev;
+}
+} // namespace capture
+
 void check_toggle_key() {
+    static bool capture_down = false;
+    if (pressed(VK_F6, capture_down)) {
+        capture::g_requested = true;
+        show_label("HDR capture: recording the next frame");
+        log_line("Capture key: recording the next frame.");
+    }
     static bool mode_down = false, saturation_down = false, shadow_down = false, colour_down = false, mix_down = false;
     static const float kSaturationSteps[] = {0.0f, 0.1f, 0.2f, 0.3f, 0.5f};
     static const float kShadowSteps[] = {0.0f, 0.2f, 0.4f, 0.6f, 0.8f};
@@ -1382,6 +1625,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     }
     hr = g_out.chain->Present(0, 0);
     if (FAILED(hr)) return fail("Present of the swap chain", hr), false;
+    capture::on_present(dev9);
     return true;
 }
 
@@ -1439,6 +1683,7 @@ void hook_device(IDirect3DDevice9 *dev) {
         g_reset = (ResetFn)hook_code(vt[VT_RESET], (void *)reset_hook);
         if (!g_reset) log_line("Reset in d3d9.dll does not start with the hot-patch prologue; a display change may stop the HDR output.");
     }
+    capture::install(dev);
     D3DDEVICE_CREATION_PARAMETERS created = {};
     dev->GetCreationParameters(&created);
     log_line("Hooked the Direct3D 9 device %p (focus window %p).", (void *)dev, (void *)created.hFocusWindow);
