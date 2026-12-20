@@ -157,7 +157,7 @@ Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float h = (ys > 0.6 && ys < 0.95 && yh > 1e-4) ? 1.0 : 0.0;
     Ratios r;
     r.mid = float4(m * ls, m * lh, m, m * (ls - lh) * (ls - lh)); // w: for the scatter of the ratio
-    r.high = float4(h * ls, h * lh, h, 0);
+    r.high = float4(h * ls, h * lh, h, (bad < 0.5 && any(s < -0.001)) ? 1.0 : 0.0); // w: the share of negative light
     r.all = float4(ls, lh, 1, bad);                                // w: the share of unusable scene pixels
     return r;
 }
@@ -871,8 +871,8 @@ void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
         read_texel(g_out.fit[g_out.fit_current], 0, 0, 0, fit);
         read_texel(g_out.ratio_all, g_out.ratio_mips - 1, 0, 0, all);
         log_line("Frame %d: real HDR: curve exponent %.3f, log c %.3f; midtones share %.3f, bright areas share %.4f; "
-                 "unusable scene pixels %.5f; scene centre %.3f %.3f %.3f.",
-                 frame, fit[1], fit[0], mid[2], high[2], all[3], centre_scene[0], centre_scene[1], centre_scene[2]);
+                 "unusable scene pixels %.5f, negative %.5f; scene centre %.3f %.3f %.3f.",
+                 frame, fit[1], fit[0], mid[2], high[2], all[3], high[3], centre_scene[0], centre_scene[1], centre_scene[2]);
     }
     log_line("Frame %d: picture centre %.3f %.3f %.3f; HDR output centre %.3f %.3f %.3f (1.0 = 80 nits).", frame, picture[0], picture[1],
              picture[2], out[0], out[1], out[2]);
