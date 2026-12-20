@@ -202,25 +202,29 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float stretched = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
     float3 scene_raw = scene.Sample(point_sampler, uv).rgb;
     if (use_scene > 0.5 && has_scene > 0.5 && fit.z > 0.5 && !bad_scene(scene_raw)) {
-        // Real HDR: the game's curve (see ps_fit), continued past white. A bright pixel shows as bright as that curve
-        // says, up to the peak. Midtones stay as the game made them.
-        float p = fit.y, log_c = fit.x;
+        // Real HDR. The fit (see ps_fit) says which world value the finished picture shows as white: picture = c *
+        // world^p is 1 at world = c^(-1/p). Above it, the brightness follows the world's own encoding, gamma 2.2, and
+        // not the fitted exponent: that one comes from the colour filter's contrast curve in the midtones, and
+        // continued past white it raised the bright areas far too steeply. A bright pixel shows as bright as the world
+        // is above white, up to the peak. Midtones stay as the game made them.
+        const float world_gamma = 2.2;
+        float world_white = exp(-fit.x / max(fit.y, 0.5));
         float3 sc = max(scene_raw, 0.0);
         float yh = luma(sc);
-        float wanted = exp(log_c + p * log(max(yh, 1e-5)));
+        float wanted = pow(max(yh / max(world_white, 1e-4), 1e-5), world_gamma);
         float w = smoothstep(0.6, 0.95, ys);
         // A soft shoulder: the extra brightness approaches the peak gradually instead of being cut off at it.
         float extra = max(wanted / max(ys, 1e-4) - 1.0, 0.0), room = top - 1.0;
         gain = lerp(1.0, 1.0 + room * extra / (extra + room), w);
-        // The game's glow around bright areas is in the picture but not in the scene, so next to a dark edge the
-        // scene gives no boost while the area beyond gets it, which shows as a dim ring. Part of the stretched boost,
-        // which follows the picture, fills it; the real highlights come on top.
+        // The game's glow around bright areas is in the picture but not in the world, so next to a dark edge the world
+        // gives no boost while the area beyond gets it, which shows as a dim ring. Part of the stretched boost, which
+        // follows the picture, fills it; the real highlights come on top.
         gain = max(gain, lerp(1.0, stretched, stretch_mix));
-        // The picture clips each colour channel at white, so a bright red is near white there. The scene keeps the
-        // colour: through the same curve per channel, at the brightness of the picture, blended in with the highlights.
+        // The picture clips each colour channel at white and carries the colour filter's tint. The highlights take
+        // the colour of the world's own light instead, through the same gamma, at the brightness of the picture.
         if (scene_colour > 0.5) {
-            float3 wanted3 = exp(log_c) * pow(max(sc, 1e-5), p);
-            float3 scene_hue = wanted3 / max(luma(wanted3), 1e-5), picture_hue = c / max(ys, 1e-5);
+            float3 light = pow(max(sc, 1e-5), world_gamma);
+            float3 scene_hue = light / max(luma(light), 1e-5), picture_hue = c / max(ys, 1e-5);
             base = lerp(picture_hue, scene_hue, w) * ys;
         }
     } else {
@@ -866,9 +870,10 @@ void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
         float fit[4] = {}, all[4] = {};
         read_texel(g_out.fit[g_out.fit_current], 0, 0, 0, fit);
         read_texel(g_out.ratio_all, g_out.ratio_mips - 1, 0, 0, all);
-        log_line("Frame %d: real HDR: curve exponent %.3f, log c %.3f; midtones share %.3f, bright areas share %.4f; "
+        log_line("Frame %d: real HDR: curve exponent %.3f, log c %.3f, world value shown as white %.3f; midtones share %.3f, bright areas share %.4f; "
                  "unusable scene pixels %.5f, negative %.5f; scene centre %.3f %.3f %.3f.",
-                 frame, fit[1], fit[0], mid[2], high[2], all[3], high[3], centre_scene[0], centre_scene[1], centre_scene[2]);
+                 frame, fit[1], fit[0], fit[1] > 0 ? std::exp(-fit[0] / std::max(fit[1], 0.5f)) : 0.0f, mid[2], high[2], all[3], high[3],
+                 centre_scene[0], centre_scene[1], centre_scene[2]);
     }
     log_line("Frame %d: picture centre %.3f %.3f %.3f; HDR output centre %.3f %.3f %.3f (1.0 = 80 nits).", frame, picture[0], picture[1],
              picture[2], out[0], out[1], out[2]);
