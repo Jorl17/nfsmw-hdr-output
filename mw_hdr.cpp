@@ -1134,7 +1134,12 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (frame == 0) announce_mode();
     if (!draw_output(s, scene, g_settings.mode)) return false;
     frame++;
-    if (frame == 1 || frame == 60 || frame == 600 || frame % 3600 == 0) report(frame, s, scene);
+    /* The first frame, then every ten seconds, whatever the frame rate. */
+    static DWORD last_report = 0;
+    if (frame == 1 || GetTickCount() - last_report >= 10000) {
+        last_report = GetTickCount();
+        report(frame, s, scene);
+    }
     hr = g_out.chain->Present(0, 0);
     if (FAILED(hr)) return fail("Present of the swap chain", hr), false;
     return true;
