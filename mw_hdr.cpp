@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
+#include "asi_settings.h"
 
 namespace {
 
@@ -70,6 +71,14 @@ Settings g_settings;
 
 /* The paper white and peak in use: from the settings, or read from Windows when they are 0. */
 float g_paper_nits = 203.0f, g_peak_nits = 1000.0f;
+/* What Windows reports for the display the game window is on, 0 when unknown. */
+float g_windows_sdr_white = 0, g_display_peak = 0;
+
+void apply_brightness() {
+    g_paper_nits = g_settings.paper_white_nits > 0 ? g_settings.paper_white_nits : g_windows_sdr_white > 0 ? g_windows_sdr_white : 203.0f;
+    g_peak_nits = g_settings.peak_nits > 0 ? g_settings.peak_nits : g_display_peak > 0 ? g_display_peak : 1000.0f;
+    if (g_peak_nits < g_paper_nits) g_peak_nits = g_paper_nits;
+}
 
 float ini_float(const char *ini, const char *key, float fallback) {
     char text[64];
@@ -145,6 +154,12 @@ float4 ps_fit(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     return last.z > 0.5 ? lerp(last, now, blend) : now;
 }
 
+// The on-screen label: white text at paper white on a darkened box. The label texture is bound as `frame`.
+float4 ps_label(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float text = frame.Sample(point_sampler, uv).g;
+    return float4(text * paper, text * paper, text * paper, max(text, 0.6));
+}
+
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 c = srgb_to_linear(saturate(frame.Sample(point_sampler, uv).rgb));
     float ys = luma(c);
@@ -217,8 +232,24 @@ struct Output {
     ID3D11RenderTargetView *ratio_rtv = nullptr, *ratio_high_rtv = nullptr, *ratio_all_rtv = nullptr;
     ID3D11ShaderResourceView *ratio_view = nullptr, *ratio_high_view = nullptr, *ratio_all_view = nullptr;
     UINT ratio_mips = 0;
+    /* The on-screen label: text drawn with GDI into a texture, shown over the picture for a few seconds. */
+    ID3D11PixelShader *ps_label = nullptr;
+    ID3D11BlendState *label_blend = nullptr;
+    ID3D11Texture2D *label = nullptr;
+    ID3D11ShaderResourceView *label_view = nullptr;
+    UINT label_width = 0, label_height = 0;
+    char label_text[96] = "";
+    bool label_drawn = false;
+    DWORD label_until = 0;
 };
 Output g_out;
+
+/* Shows text over the picture for a few seconds, and writes it to the log. */
+void show_label(const char *text) {
+    std::snprintf(g_out.label_text, sizeof g_out.label_text, "%s", text);
+    g_out.label_drawn = false;
+    g_out.label_until = GetTickCount() + 3000;
+}
 
 void find_share_flag();
 DWORD *share_flag_in(IDirect3DDevice9 *dev);
@@ -271,7 +302,7 @@ float windows_sdr_white(const wchar_t *device) {
 /* Choose the paper white and peak: the settings when set, otherwise what Windows knows about the display the game
  * window is on. Logs which values are used and where they come from. */
 void choose_brightness() {
-    float sdr_white = 0, peak = 0;
+    float &sdr_white = g_windows_sdr_white, &peak = g_display_peak;
     bool hdr_on = false;
     IDXGIOutput *output = nullptr;
     IDXGIOutput6 *output6 = nullptr;
@@ -286,9 +317,7 @@ void choose_brightness() {
     }
     release(output6);
     release(output);
-    g_paper_nits = g_settings.paper_white_nits > 0 ? g_settings.paper_white_nits : sdr_white > 0 ? sdr_white : 203.0f;
-    g_peak_nits = g_settings.peak_nits > 0 ? g_settings.peak_nits : peak > 0 ? peak : 1000.0f;
-    if (g_peak_nits < g_paper_nits) g_peak_nits = g_paper_nits;
+    apply_brightness();
     log_line("Display: HDR %s in Windows, SDR content brightness %.0f nits, reported peak %.0f nits. Using paper white %.0f nits (%s) "
              "and peak %.0f nits (%s).",
              hdr_on ? "on" : "OFF", sdr_white, peak, g_paper_nits,
@@ -373,6 +402,21 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps_fit", "ps_5_0", 0, 0, &code, &errors);
     if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps_fit);
     release(code);
+    if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps_label", "ps_5_0", 0, 0, &code, &errors);
+    if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps_label);
+    release(code);
+    if (SUCCEEDED(hr)) {
+        D3D11_BLEND_DESC blend = {};
+        blend.RenderTarget[0].BlendEnable = TRUE;
+        blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blend.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        hr = g_out.dev11->CreateBlendState(&blend, &g_out.label_blend);
+    }
     for (int i = 0; i < 2 && SUCCEEDED(hr); i++) {
         D3D11_TEXTURE2D_DESC fd = {};
         fd.Width = fd.Height = fd.MipLevels = fd.ArraySize = 1;
@@ -487,9 +531,10 @@ bool ensure_size(Source &s, UINT width, UINT height) {
 namespace mw {
 const uintptr_t kSceneSurface = 0x00982960;        // level 0 surface of the full-size scene texture (0x0093E7BC)
 const uintptr_t kSceneFormat = 0x008F9AE8;         // D3DFORMAT of the scene and its multisampled render target
-const uintptr_t kMultisample = 0x00901808;         // D3DMULTISAMPLE_TYPE of that render target, 0 without FSAA
+const uintptr_t kFSAALevel = 0x00901808;           // g_FSAALevel: the quality of D3DMULTISAMPLE_NONMASKABLE, 0 without FSAA
 const uintptr_t kDevice = 0x00982BDC;              // the game's IDirect3DDevice9 *
-const uintptr_t kSceneEnabled = 0x009017E0;        // the world is drawn into the scene texture
+const uintptr_t kSceneEnabled = 0x009017E0;        // the world is drawn into the scene texture, not onto the back buffer
+const uintptr_t kSceneAllowed = 0x00901868;        // the highest value kSceneEnabled may have; the game sets it to 0 on every card
 const uintptr_t kOverBright = 0x009017FC;          // g_OverBrightEnable, the bloom
 const uintptr_t kVisualTreatment = 0x00901828;     // g_VisualTreatment
 const uintptr_t kCreatePostTargets = 0x006C2E60;   // creates the post-process targets, on setup and after a reset
@@ -508,7 +553,9 @@ int read_int(uintptr_t at) { return *(volatile int *)at; }
 IDirect3DSurface9 *scene_surface() { return *(IDirect3DSurface9 *volatile *)kSceneSurface; }
 
 /* Whether the game's device can render the scene in 16-bit float at the multisampling the game asks for, and blend
- * into it (the bloom is added to the scene with blending). */
+ * into it (the bloom is added to the scene with blending). With FSAA on, the game multisamples its device and the
+ * scene's render target as D3DMULTISAMPLE_NONMASKABLE with g_FSAALevel as the quality, so the format must offer more
+ * quality levels than that. */
 bool can_use_float(IDirect3DDevice9 *dev, const char **why) {
     IDirect3D9 *d3d = nullptr;
     dev->GetDirect3D(&d3d);
@@ -529,32 +576,45 @@ bool can_use_float(IDirect3DDevice9 *dev, const char **why) {
                                       D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING, D3DRTYPE_TEXTURE,
                                       D3DFMT_A16B16G16R16F)))
         ok = false, *why = "no 16-bit float render target with blending";
-    int samples = read_int(kMultisample);
-    if (ok && samples > 0 &&
-        FAILED(d3d->CheckDeviceMultiSampleType(created.AdapterOrdinal, created.DeviceType, D3DFMT_A16B16G16R16F, windowed,
-                                               (D3DMULTISAMPLE_TYPE)samples, nullptr)))
-        ok = false, *why = "no 16-bit float multisampling at the game's FSAA level";
+    int quality = read_int(kFSAALevel);
+    if (ok && quality > 0) {
+        DWORD levels8 = 0, levels16 = 0;
+        d3d->CheckDeviceMultiSampleType(created.AdapterOrdinal, created.DeviceType, D3DFMT_A8R8G8B8, windowed,
+                                        D3DMULTISAMPLE_NONMASKABLE, &levels8);
+        HRESULT hr = d3d->CheckDeviceMultiSampleType(created.AdapterOrdinal, created.DeviceType, D3DFMT_A16B16G16R16F, windowed,
+                                                     D3DMULTISAMPLE_NONMASKABLE, &levels16);
+        log_line("FSAA level %d: the card offers %lu quality levels in 8-bit and %lu in 16-bit float.", quality,
+                 (unsigned long)levels8, (unsigned long)levels16);
+        if (FAILED(hr) || (int)levels16 <= quality) ok = false, *why = "the card has fewer 16-bit float FSAA levels than the game's FSAA level";
+    }
     d3d->Release();
     return ok;
 }
 
+/* True while the scene is our 16-bit float one and the game draws the world into it. */
+bool g_scene_path_on = false;
+
 typedef void(__cdecl *CreatePostTargetsFn)();
 CreatePostTargetsFn g_create_post_targets;
 
-/* In place of the game's call from its device setup: choose the scene format, then create the targets. */
+/* In place of the game's call from its device setup: choose the scene format, then create the targets. With the
+ * scene in 16-bit float we also turn on the game's path that draws the world into the scene (kSceneEnabled): its
+ * code is in speed.exe, but the game's hardware check allows it on no card, so on PC the world is otherwise always
+ * drawn straight onto the 8-bit back buffer, where every highlight is cut at white. */
 void __cdecl create_post_targets_hook() {
     IDirect3DDevice9 *dev = *(IDirect3DDevice9 *volatile *)kDevice;
     const char *why = "";
     bool use_float = g_settings.enabled && g_settings.upgrade_scene && dev && can_use_float(dev, &why);
-    /* When creating a scene target fails, the game clears these four switches (scene drawing, bloom and two more of
-     * the same group) and creates no scene. We keep them to put them back before creating the targets in 8-bit. */
-    const uintptr_t switches[4] = {kSceneEnabled, kOverBright, 0x00901884, 0x00901868};
+    /* When creating a scene target fails, the game clears these four switches (scene drawing, bloom and their
+     * maximums) and creates no scene. We keep them to put them back before creating the targets in 8-bit. */
+    const uintptr_t switches[4] = {kSceneEnabled, kOverBright, 0x00901884, kSceneAllowed};
     int before[4];
     for (int i = 0; i < 4; i++) before[i] = read_int(switches[i]);
     *(volatile DWORD *)kSceneFormat = use_float ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
+    if (use_float) *(volatile int *)kSceneAllowed = 1, *(volatile int *)kSceneEnabled = 1;
     g_create_post_targets();
     IDirect3DSurface9 *scene = scene_surface();
-    if (use_float && !scene && (before[0] || before[1])) {
+    if (use_float && !scene) {
         log_line("Scene in 16-bit float: the game could not create its targets; creating them again in 8-bit.");
         for (int i = 0; i < 4; i++) *(volatile int *)switches[i] = before[i];
         *(volatile DWORD *)kSceneFormat = D3DFMT_A8R8G8B8;
@@ -563,11 +623,23 @@ void __cdecl create_post_targets_hook() {
         use_float = false;
         why = "creating the 16-bit float targets failed";
     }
+    g_scene_path_on = use_float;
     D3DSURFACE_DESC d = {};
     if (scene) scene->GetDesc(&d);
-    log_line("Game targets created: scene %s (%ux%u format %d), multisample %d, scene drawing %d, bloom %d, visual treatment %d%s%s.",
-             scene ? "on" : "off", d.Width, d.Height, (int)d.Format, read_int(kMultisample), read_int(kSceneEnabled),
+    log_line("Game targets created: scene %s (%ux%u format %d), FSAA level %d, scene drawing %d, bloom %d, visual treatment %d%s%s.",
+             scene ? "on" : "off", d.Width, d.Height, (int)d.Format, read_int(kFSAALevel), read_int(kSceneEnabled),
              read_int(kOverBright), read_int(kVisualTreatment), use_float ? "" : "; scene kept in 8-bit: ", use_float ? "" : why);
+}
+
+/* The game checks its hardware maximums again at some points and would turn the scene path off; at each frame we
+ * keep it on while our 16-bit float scene exists. */
+void keep_scene_path() {
+    if (!g_scene_path_on || !scene_surface() || read_int(kSceneEnabled)) return;
+    static bool told = false;
+    if (!told) log_line("The game turned the scene path off again; turning it back on.");
+    told = true;
+    *(volatile int *)kSceneAllowed = 1;
+    *(volatile int *)kSceneEnabled = 1;
 }
 
 /* Redirect the call to kCreatePostTargets inside kSetupDevice to our function. */
@@ -713,6 +785,73 @@ void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
              picture[2], out[0], out[1], out[2]);
 }
 
+/* Draws the label text with GDI into a texture sized for a picture `height` pixels high. */
+bool draw_label_text(UINT height) {
+    UINT h = std::max(32u, height / 18), w = h * 9;
+    if (!g_out.label || g_out.label_width != w || g_out.label_height != h) {
+        release(g_out.label_view);
+        release(g_out.label);
+        D3D11_TEXTURE2D_DESC d = {};
+        d.Width = w;
+        d.Height = h;
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        d.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        if (FAILED(g_out.dev11->CreateTexture2D(&d, nullptr, &g_out.label)) ||
+            FAILED(g_out.dev11->CreateShaderResourceView(g_out.label, nullptr, &g_out.label_view))) {
+            release(g_out.label);
+            return false;
+        }
+        g_out.label_width = w;
+        g_out.label_height = h;
+    }
+    IDXGISurface1 *surface = nullptr;
+    HDC dc = nullptr;
+    if (FAILED(g_out.label->QueryInterface(__uuidof(IDXGISurface1), (void **)&surface)) || FAILED(surface->GetDC(TRUE, &dc))) {
+        release(surface);
+        return false;
+    }
+    RECT box = {0, 0, (LONG)w, (LONG)h};
+    FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    HFONT font = CreateFontA(-(int)(h * 0.55f), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, "Segoe UI");
+    HGDIOBJ old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT text = {(LONG)(h * 0.35f), 0, (LONG)w, (LONG)h};
+    DrawTextA(dc, g_out.label_text, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+    DeleteObject(font);
+    surface->ReleaseDC(nullptr);
+    surface->Release();
+    return true;
+}
+
+/* Draws the label over the picture in the top left corner while it is shown. */
+void draw_label(ID3D11RenderTargetView *rtv, UINT height) {
+    if (!g_out.label_text[0] || (LONG)(GetTickCount() - g_out.label_until) >= 0) return;
+    if (!g_out.label_drawn) {
+        g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView *none[5] = {};
+        g_out.ctx->PSSetShaderResources(0, 5, none);
+        if (!draw_label_text(height)) return;
+        g_out.label_drawn = true;
+    }
+    float margin = (float)g_out.label_height * 0.5f;
+    D3D11_VIEWPORT vp = {margin, margin, (float)g_out.label_width, (float)g_out.label_height, 0, 1};
+    g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    g_out.ctx->OMSetBlendState(g_out.label_blend, nullptr, 0xffffffff);
+    g_out.ctx->RSSetViewports(1, &vp);
+    g_out.ctx->PSSetShader(g_out.ps_label, nullptr, 0);
+    g_out.ctx->PSSetShaderResources(0, 1, &g_out.label_view);
+    g_out.ctx->Draw(3, 0);
+    g_out.ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ID3D11ShaderResourceView *none = nullptr;
+    g_out.ctx->PSSetShaderResources(0, 1, &none);
+}
+
 /* Draws the HDR output into the swap chain's buffer, with the highlights from the scene (mode 1) or by expanding the
  * SDR picture (mode 0). */
 bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
@@ -788,17 +927,156 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
     g_out.ctx->Draw(3, 0);
     ID3D11ShaderResourceView *none[5] = {};
     g_out.ctx->PSSetShaderResources(0, 5, none);
+    draw_label(rtv, td.Height);
     rtv->Release();
     return true;
 }
 
+/* Shows the mode over the picture. "Real" when the player picked it but the game has no 16-bit float scene shows
+ * what is actually used. */
+void announce_mode() {
+    show_label(g_settings.mode == MODE_OFF       ? "HDR: Off"
+               : g_settings.mode == MODE_STRETCH ? "HDR: Stretched"
+               : mw::g_scene_path_on             ? "HDR: Real"
+                                                 : "HDR: Real not available, stretched");
+}
+
+void announce_brightness() {
+    char text[96];
+    std::snprintf(text, sizeof text, "HDR: paper white %.0f nits, peak %.0f nits", g_paper_nits, g_peak_nits);
+    show_label(text);
+}
+
+/* Settings that the player changes in the game, through the ASI Settings interface
+ * (github.com/ThirteenAG/FusionFixUtils, asi_settings): Fusion Fix's "Plugins" options page shows them. settings.json
+ * and text.en.json, built into this plugin as resources, describe them; the ids, ranges and defaults there must match
+ * this table. We keep the values in AppRecipes.HdrOutput.NFSMW.ini, so the description marks them "storage": "native"
+ * and editors outside the game leave the ini alone. */
+namespace menu {
+enum class Kind { Int, Float, Bool };
+
+struct Setting {
+    const char *key; // the key in [HDR]; the id is "HDR.<key>"
+    Kind kind;
+    float min, max;
+    void *target;
+};
+
+const Setting kTable[] = {
+    {"Mode", Kind::Int, 0, 3, &g_settings.mode},
+    {"PaperWhiteNits", Kind::Float, 0, 1000, &g_settings.paper_white_nits},
+    {"PeakNits", Kind::Float, 0, 4000, &g_settings.peak_nits},
+    {"UpgradeScene", Kind::Bool, 0, 1, &g_settings.upgrade_scene},
+    {"HighlightPower", Kind::Float, 1, 8, &g_settings.highlight_power},
+};
+
+const Setting *find(const char *id) {
+    if (!id || _strnicmp(id, "HDR.", 4) != 0) return nullptr;
+    for (const Setting &s : kTable)
+        if (_stricmp(id + 4, s.key) == 0) return &s;
+    return nullptr;
+}
+
+void format(const Setting &s, char *text, size_t size) {
+    if (s.kind == Kind::Bool) std::snprintf(text, size, "%d", *(bool *)s.target ? 1 : 0);
+    else if (s.kind == Kind::Int) std::snprintf(text, size, "%d", *(int *)s.target);
+    else if (s.key[0] == 'H') std::snprintf(text, size, "%.1f", *(float *)s.target);
+    else std::snprintf(text, size, "%d", (int)std::lround(*(float *)s.target));
+}
+
+struct Subscriber {
+    int32_t token;
+    AsiSettingsChanged callback;
+    void *context;
+};
+Subscriber g_subscribers[8];
+int32_t g_next_token = 1;
+
+void notify(const char *id) {
+    for (const Subscriber &s : g_subscribers)
+        if (s.token) s.callback(s.context, id);
+}
+
+int32_t ASI_SETTINGS_CALL get(const char *id, char *value, uint32_t size) {
+    const Setting *s = find(id);
+    if (!s) return ASI_SETTINGS_UNKNOWN_ID;
+    char text[32];
+    format(*s, text, sizeof text);
+    if (value && size) std::snprintf(value, size, "%s", text);
+    return (int32_t)std::strlen(text);
+}
+
+int32_t ASI_SETTINGS_CALL set(const char *id, const char *value) {
+    const Setting *s = find(id);
+    if (!s || !value) return s ? ASI_SETTINGS_INVALID_VALUE : ASI_SETTINGS_UNKNOWN_ID;
+    char *end = nullptr;
+    float v = std::strtof(value, &end);
+    if (end == value || !std::isfinite(v) || v < s->min || v > s->max) return ASI_SETTINGS_INVALID_VALUE;
+    if (s->kind == Kind::Int && (v != std::floor(v) || (s->target == &g_settings.mode && v == 2))) return ASI_SETTINGS_INVALID_VALUE;
+    if (s->kind == Kind::Bool && v != 0 && v != 1) return ASI_SETTINGS_INVALID_VALUE;
+    if (s->kind == Kind::Bool) *(bool *)s->target = v != 0;
+    else if (s->kind == Kind::Int) *(int *)s->target = (int)v;
+    else *(float *)s->target = v;
+    apply_brightness();
+    char text[32], ini[MAX_PATH];
+    format(*s, text, sizeof text);
+    std::snprintf(ini, sizeof ini, "%sAppRecipes.HdrOutput.NFSMW.ini", g_dir);
+    bool written = WritePrivateProfileStringA("HDR", s->key, text, ini) != 0;
+    log_line("Settings: %s = %s, changed in the game%s.", s->key, text, written ? "" : " (could not write the ini)");
+    if (s->target == &g_settings.mode) announce_mode();
+    else if (s->target == &g_settings.paper_white_nits || s->target == &g_settings.peak_nits) announce_brightness();
+    notify(id);
+    return ASI_SETTINGS_OK;
+}
+
+int32_t ASI_SETTINGS_CALL subscribe(AsiSettingsChanged callback, void *context) {
+    if (!callback) return ASI_SETTINGS_INVALID_VALUE;
+    for (Subscriber &s : g_subscribers)
+        if (!s.token) return s = {g_next_token++, callback, context}, s.token;
+    return ASI_SETTINGS_INTERNAL;
+}
+
+int32_t ASI_SETTINGS_CALL unsubscribe(int32_t token) {
+    for (Subscriber &s : g_subscribers)
+        if (s.token == token) return s = {}, ASI_SETTINGS_OK;
+    return ASI_SETTINGS_UNKNOWN_ID;
+}
+
+int32_t ASI_SETTINGS_CALL reload() {
+    read_settings();
+    apply_brightness();
+    for (const Setting &s : kTable) {
+        char id[40];
+        std::snprintf(id, sizeof id, "HDR.%s", s.key);
+        notify(id);
+    }
+    return ASI_SETTINGS_OK;
+}
+
+/* The mode the player picked can be "Real" while no 16-bit float scene exists; the reason is given here. */
+int32_t ASI_SETTINGS_CALL get_state(const char *id, char *reason, uint32_t size) {
+    const Setting *s = find(id);
+    if (!s) return ASI_SETTINGS_UNKNOWN_ID;
+    const char *text = "";
+    if (s->target == &g_settings.mode && g_settings.mode == MODE_SCENE && !mw::g_scene_path_on)
+        text = "Real HDR is not available now, so the picture is stretched; the log says why.";
+    if (reason && size) std::snprintf(reason, size, "%s", text);
+    return 0;
+}
+
+const AsiSettingsApi kApi = {sizeof(AsiSettingsApi), ASI_SETTINGS_VERSION, "AppRecipes.HdrOutput.NFSMW", get, set, nullptr, nullptr,
+                             subscribe, unsubscribe, reload, get_state};
+} // namespace menu
+
 /* The toggle key cycles: highlights from the scene, stretched picture, off. Off shows the finished SDR picture
  * unchanged at paper white. (Handing the window back to Direct3D 9 left the picture frozen: once a flip swap chain was
- * on the window, Direct3D 9's frames no longer reached the screen.) */
+ * on the window, Direct3D 9's frames no longer reached the screen.) The menu page shows the mode. */
 void toggle() {
     if (g_settings.mode == MODE_OFF) g_settings.mode = MODE_SCENE, log_line("Toggle key: HDR real, from the scene.");
     else if (g_settings.mode == MODE_SCENE) g_settings.mode = MODE_STRETCH, log_line("Toggle key: HDR stretched.");
     else g_settings.mode = MODE_OFF, log_line("Toggle key: HDR off, the picture as without HDR.");
+    announce_mode();
+    menu::notify("HDR.Mode");
 }
 
 void check_toggle_key() {
@@ -846,13 +1124,15 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     hr = dev9->StretchRect(back, nullptr, s.shared9_surface, nullptr, D3DTEXF_NONE);
     back->Release();
     if (FAILED(hr)) return fail("StretchRect into the shared texture", hr), false;
+    mw::keep_scene_path();
     ID3D11ShaderResourceView *scene = g_settings.mode == MODE_SCENE ? copy_scene(dev9) : nullptr;
     if (s.done9) {
         s.done9->Issue(D3DISSUE_END);
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
     }
-    if (!draw_output(s, scene, g_settings.mode)) return false;
     static int frame = 0;
+    if (frame == 0) announce_mode();
+    if (!draw_output(s, scene, g_settings.mode)) return false;
     frame++;
     if (frame == 1 || frame == 60 || frame == 600 || frame % 3600 == 0) report(frame, s, scene);
     hr = g_out.chain->Present(0, 0);
@@ -1023,6 +1303,8 @@ void install() {
 }
 
 } // namespace
+
+extern "C" __declspec(dllexport) const AsiSettingsApi *ASI_SETTINGS_CALL AsiSettings_GetApi(uint32_t) { return &menu::kApi; }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {

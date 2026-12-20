@@ -1,0 +1,19 @@
+{
+  "plugin.name": "HDR Output",
+  "page.hdr": "HDR",
+  "mode": "HDR",
+  "mode.description": "Real: highlights from the game's own lighting, brighter than white where the game made them so. Stretched: the finished picture expanded, which lifts everything bright. Off: the picture as without HDR. F9 switches too.",
+  "mode.real": "Real",
+  "mode.stretched": "Stretched",
+  "mode.off": "Off",
+  "paperwhite": "Paper White",
+  "paperwhite.description": "Brightness of white text and of everything up to white. Windows uses the SDR content brightness of the display, so the game matches the desktop.",
+  "paperwhite.windows": "Windows",
+  "peak": "Peak Brightness",
+  "peak.description": "Brightness the brightest highlights reach. Display uses the peak the display reports to Windows.",
+  "peak.display": "Display",
+  "upgrade": "Real HDR Rendering",
+  "upgrade.description": "Draws the world into a 16-bit image so the game's highlights survive, using a render path the PC version has but never turns on. Off draws as the original game. Applies after a restart.",
+  "power": "Stretch Highlight Power",
+  "power.description": "Stretched mode only: how much the stretching keeps to the highlights; higher leaves more of the picture at paper white."
+}

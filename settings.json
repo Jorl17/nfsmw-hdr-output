@@ -1,0 +1,51 @@
+{
+  "format": "asi-settings",
+  "version": "1.0",
+  "plugin": {
+    "id": "AppRecipes.HdrOutput.NFSMW",
+    "name": "@plugin.name",
+    "games": [ { "name": "Need for Speed Most Wanted", "exe": [ "speed.exe" ] } ]
+  },
+  "pages": [
+    { "id": "hdr", "title": "@page.hdr", "section": "display" }
+  ],
+  "settings": [
+    {
+      "id": "HDR.Mode", "type": "choice", "default": 1,
+      "choices": [
+        { "value": 1, "label": "@mode.real" },
+        { "value": 0, "label": "@mode.stretched" },
+        { "value": 3, "label": "@mode.off" }
+      ],
+      "label": "@mode", "description": "@mode.description",
+      "control": [ "cycler" ], "storage": "native"
+    },
+    {
+      "id": "HDR.PaperWhiteNits", "type": "int", "default": 0,
+      "min": 0, "max": 1000, "step": 10, "unit": "nits",
+      "special": [ { "value": 0, "label": "@paperwhite.windows" } ],
+      "label": "@paperwhite", "description": "@paperwhite.description",
+      "control": [ "stepper" ], "storage": "native",
+      "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
+    },
+    {
+      "id": "HDR.PeakNits", "type": "int", "default": 0,
+      "min": 0, "max": 4000, "step": 50, "unit": "nits",
+      "special": [ { "value": 0, "label": "@peak.display" } ],
+      "label": "@peak", "description": "@peak.description",
+      "control": [ "stepper" ], "storage": "native",
+      "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
+    },
+    {
+      "id": "HDR.UpgradeScene", "type": "bool", "default": 1,
+      "label": "@upgrade", "description": "@upgrade.description",
+      "apply": "restart", "storage": "native"
+    },
+    {
+      "id": "HDR.HighlightPower", "type": "float", "default": 4.0,
+      "min": 1.0, "max": 8.0, "step": 0.5, "decimals": 1,
+      "label": "@power", "description": "@power.description",
+      "visibility": "file", "storage": "native"
+    }
+  ]
+}
