@@ -143,6 +143,21 @@ float3 srgb_to_linear(float3 c) {
 
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
+// Hue in degrees, 0 to 360 (0 red, 60 yellow, 120 green, 240 blue).
+float hue(float3 c) {
+    float top = max(c.r, max(c.g, c.b)), bottom = min(c.r, min(c.g, c.b)), range = top - bottom;
+    if (range <= 1e-6) return 0.0;
+    float h = top == c.r ? (c.g - c.b) / range : top == c.g ? 2.0 + (c.b - c.r) / range : 4.0 + (c.r - c.g) / range;
+    return frac(h / 6.0) * 360.0;
+}
+
+// How much saturation a colour gets: none from orange to yellow (about 15 to 75 degrees, which holds browns too), the
+// full amount for reds below about 5 degrees and from yellow-green on, with a soft change in between.
+float saturation_weight(float3 c) {
+    float h = hue(c);
+    return 1.0 - smoothstep(5.0, 15.0, h) * (1.0 - smoothstep(75.0, 90.0, h));
+}
+
 // Samples of the game's curve from scene to picture, as averages of log brightness: in the midtones (target 0) and
 // in the bright areas below white (target 1), each (log picture, log scene, share). Target 2 has the average log
 // brightness of the whole picture and scene.
@@ -238,9 +253,11 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float y = luma(hdr);
     if (shadow_depth > 0.0 && y < pivot) hdr *= pow(max(y, 1e-6) / pivot, shadow_depth);
     // Saturation: colours pushed away from grey at the same brightness. In scRGB a channel may go below 0, which is a
-    // colour outside the SDR range that an HDR display can show.
+    // colour outside the SDR range that an HDR display can show. Yellows, oranges and browns are left out: the road,
+    // dirt and the yellow of the game's colour filter. Reds, greens, blues and purples get it, such as tail lights,
+    // car paint, signs and foliage.
     y = luma(hdr);
-    hdr = y + (hdr - y) * (1.0 + saturation);
+    hdr = y + (hdr - y) * (1.0 + saturation * saturation_weight(hdr));
     if (not_finite(hdr)) hdr = c; // never show a broken value: the SDR picture instead
     return float4(hdr * paper, 1.0);
 }

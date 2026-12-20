@@ -17,7 +17,7 @@
   "mix": "Stretched Share",
   "mix.description": "Real mode: every bright area gets at least this part of the stretched boost, and the game's own highlights come on top. It fills the dim ring that the game's glow leaves around dark edges. F7 steps through 0, 25, 50, 75 and 100 %.",
   "saturation": "Saturation",
-  "saturation.description": "Pushes colours away from grey into the wider colour range of HDR, for stronger reds, greens and blues. 0 keeps the game's colours. F10 steps through 0, 10, 20, 30 and 50 %.",
+  "saturation.description": "Pushes reds, greens, blues and purples away from grey into the wider colour range of HDR, such as tail lights, car paint and signs. Yellows, oranges and browns, like the road and the colour filter, stay as they are. 0 keeps the game's colours. F10 steps through 0, 10, 20, 30 and 50 %.",
   "shadows": "Shadow Depth",
   "shadows.description": "Deepens the darks below the midtones, which the game's colour filter lifts towards grey. Midtones and highlights stay as they are. F11 steps through 0, 0.2, 0.4, 0.6 and 0.8.",
   "upgrade": "Real HDR Rendering",
