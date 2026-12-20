@@ -11,15 +11,13 @@
  * instructions, confirm on a throwaway plain device that setting the field turns sharing on, and set it on the game's
  * device only around our own CreateTexture, putting the old value back right after.
  *
- * The highlights come from the game's scene texture. Most Wanted draws the world into a full-size texture (the
- * "scene", DAT_0093e7bc with its surface DAT_00982960), adds the bloom to it and draws it onto the back buffer, where
- * the colour filter, motion blur, Fusion Fix's SMAA and the HUD follow. The world and car shaders write values above
- * 1.0, but the scene texture is 8-bit, so they are cut at white. The game reads the scene format from one global
- * (0x008F9AE8, A8R8G8B8) in the function that creates its post-process targets (0x006C2E60), on device setup and after
- * every reset. We call that function through our own: when the device can render, blend and multisample in
- * A16B16G16R16F, we set the global to that format first, so the scene keeps its highlights. At Present we copy the
- * scene and fit the curve from scene to finished picture, as picture = c * scene^p, through the midtones and the bright
- * areas below white, and continue it past white up to PeakNits. Below white the picture stays as the game made it.
+ * The highlights come from the game's own lighting. Most Wanted draws the world, its post passes and the HUD into the
+ * surface it keeps at 0x00982A28, which it reads from the device's 8-bit back buffer, so every value the world and car
+ * shaders compute above 1 is cut at white. Right after the game read the back buffer, we put a 16-bit float target of
+ * the same size and multisampling there, so the whole frame is drawn in 16-bit. Right before the bloom, the target
+ * holds the world with its real highlights, and we copy it. At Present we fit the curve from that world to the
+ * finished picture, as picture = c * world^p, through the midtones and the bright areas below white, and continue it
+ * past white up to the peak. Below white the picture stays as the game and Fusion Fix made it.
  *
  * Settings are in AppRecipes.HdrOutput.NFSMW.ini next to this file. With Enabled = 0, or when anything fails, the game
  * shows its frames through Direct3D 9 as before, and the reason is in AppRecipes.HdrOutput.NFSMW.log. */
@@ -72,7 +70,6 @@ struct Settings {
     float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
     float stretch_mix = 0.5f;      // 0 to 1: in real mode, each pixel gets at least this part of the stretched boost
     int capture_frame = 0;         // test: start a capture by itself at this frame (0: only with the capture key)
-    bool path_8bit = false;        // test: the scene drawing path with the game's 8-bit scene, to tell the path from the format
     int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
 };
 Settings g_settings;
@@ -112,7 +109,6 @@ void read_settings() {
     g_settings.colour_key = (int)GetPrivateProfileIntA("HDR", "SceneColourKey", VK_F8, ini);
     g_settings.stretch_mix = std::clamp(ini_float(ini, "StretchMix", g_settings.stretch_mix), 0.0f, 1.0f);
     g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
-    g_settings.path_8bit = GetPrivateProfileIntA("HDR", "PathIn8Bit", 0, ini) != 0;
     g_settings.capture_frame = (int)GetPrivateProfileIntA("Test", "CaptureFrame", 0, ini);
 }
 
@@ -591,12 +587,12 @@ const uintptr_t kSceneSurface = 0x00982960;        // level 0 surface of the ful
 const uintptr_t kSceneFormat = 0x008F9AE8;         // D3DFORMAT of the scene and its multisampled render target
 const uintptr_t kFSAALevel = 0x00901808;           // g_FSAALevel: the quality of D3DMULTISAMPLE_NONMASKABLE, 0 without FSAA
 const uintptr_t kDevice = 0x00982BDC;              // the game's IDirect3DDevice9 *
-const uintptr_t kSceneEnabled = 0x009017E0;        // the world is drawn into the scene texture, not onto the back buffer
-const uintptr_t kSceneAllowed = 0x00901868;        // the highest value kSceneEnabled may have; the game sets it to 0 on every card
+const uintptr_t kSceneEnabled = 0x009017E0;        // the unused path that would draw the world into the scene texture
 const uintptr_t kOverBright = 0x009017FC;          // g_OverBrightEnable, the bloom
 const uintptr_t kVisualTreatment = 0x00901828;     // g_VisualTreatment
+const uintptr_t kBackBuffer = 0x00982A28;          // IDirect3DSurface9 *: the target the world and the post passes draw into
 const uintptr_t kCreatePostTargets = 0x006C2E60;   // creates the post-process targets, on setup and after a reset
-const uintptr_t kSetupDevice = 0x006BD7C0;         // calls kCreatePostTargets
+const uintptr_t kSetupDevice = 0x006BD7C0;         // reads the back buffer into kBackBuffer, then calls kCreatePostTargets
 const uintptr_t kFormatReads[2] = {0x006C3000, 0x006C309D};
 const unsigned char kFormatReadCode[2][6] = {{0x8B, 0x15, 0xE8, 0x9A, 0x8F, 0x00}, {0x8B, 0x0D, 0xE8, 0x9A, 0x8F, 0x00}};
 
@@ -615,111 +611,82 @@ bool code_matches() {
     return *(const DWORD *)kSceneFormat == D3DFMT_A8R8G8B8;
 }
 
-bool readable(uintptr_t address, size_t size);
 /* True once install() found the code of speed.exe 1.3 at its addresses; the game's globals are read only then. */
 bool g_game_known = false;
 int read_int(uintptr_t at) { return g_game_known && readable(at, 4) ? *(volatile int *)at : -1; }
 
 IDirect3DSurface9 *scene_surface() { return g_game_known ? *(IDirect3DSurface9 *volatile *)kSceneSurface : nullptr; }
 
-/* Whether the game's device can render the scene in 16-bit float at the multisampling the game asks for, and blend
- * into it (the bloom is added to the scene with blending). With FSAA on, the game multisamples its device and the
- * scene's render target as D3DMULTISAMPLE_NONMASKABLE with g_FSAALevel as the quality, so the format must offer more
- * quality levels than that. */
-bool can_use_float(IDirect3DDevice9 *dev, const char **why) {
+/* The 16-bit frame. The game draws the world, its post passes and the HUD into the surface in kBackBuffer, which it
+ * reads from the device's back buffer at setup and after every reset (0x006BD7C0); it also fills its table of render
+ * targets from it (0x006BD0D0, entry 0 is the main view). In 8-bit, every value the shaders compute above 1 is cut at
+ * white. Right after the game read the back buffer, we put a 16-bit float render target of the same size and
+ * multisampling in kBackBuffer, so the whole frame is drawn in 16-bit. The game owns that target as it owned the back
+ * buffer (it releases kBackBuffer before a reset), and we keep the back buffer, to show the frame through Direct3D 9
+ * when the HDR output is not used and to release it before the reset. */
+IDirect3DSurface9 *g_frame16 = nullptr;    // in kBackBuffer while the swap is on; the game owns it
+IDirect3DSurface9 *g_real_back = nullptr;  // the device's back buffer, which the game would otherwise draw into; ours
+bool g_frame_on = false;
+
+/* Puts a 16-bit float target in kBackBuffer when the device can render, multisample and copy it as the game needs:
+ * the game copies kBackBuffer into its 8-bit textures for the bloom and the colour filter. */
+void swap_back_buffer(IDirect3DDevice9 *dev) {
+    IDirect3DSurface9 *real = *(IDirect3DSurface9 *volatile *)kBackBuffer;
+    if (!dev || !real) return;
+    D3DSURFACE_DESC d;
+    real->GetDesc(&d);
     IDirect3D9 *d3d = nullptr;
     dev->GetDirect3D(&d3d);
-    if (!d3d) return *why = "no Direct3D object", false;
     D3DDEVICE_CREATION_PARAMETERS created = {};
     dev->GetCreationParameters(&created);
-    D3DDISPLAYMODE mode = {};
-    d3d->GetAdapterDisplayMode(created.AdapterOrdinal, &mode);
-    bool windowed = true;
-    IDirect3DSwapChain9 *chain = nullptr;
-    if (SUCCEEDED(dev->GetSwapChain(0, &chain))) {
-        D3DPRESENT_PARAMETERS pp;
-        if (SUCCEEDED(chain->GetPresentParameters(&pp))) windowed = pp.Windowed != FALSE;
-        chain->Release();
+    const char *why = nullptr;
+    DWORD levels = 0;
+    if (!d3d) why = "no Direct3D object";
+    else if (FAILED(d3d->CheckDeviceMultiSampleType(created.AdapterOrdinal, created.DeviceType, D3DFMT_A16B16G16R16F, TRUE, d.MultiSampleType, &levels)) ||
+             (d.MultiSampleType != D3DMULTISAMPLE_NONE && levels <= d.MultiSampleQuality))
+        why = "the card has no 16-bit float target at the game's FSAA level";
+    else if (FAILED(d3d->CheckDeviceFormatConversion(created.AdapterOrdinal, created.DeviceType, D3DFMT_A16B16G16R16F, D3DFMT_A8R8G8B8)))
+        why = "the card cannot copy a 16-bit float target into an 8-bit one";
+    release(d3d);
+    IDirect3DSurface9 *target = nullptr;
+    HRESULT hr = why ? E_FAIL : dev->CreateRenderTarget(d.Width, d.Height, D3DFMT_A16B16G16R16F, d.MultiSampleType, d.MultiSampleQuality, FALSE, &target, nullptr);
+    if (FAILED(hr)) {
+        log_line("Real HDR off: the frame stays in 8-bit: %s (0x%08lX).", why ? why : "creating the 16-bit target failed", (unsigned long)hr);
+        return;
     }
-    bool ok = true;
-    if (FAILED(d3d->CheckDeviceFormat(created.AdapterOrdinal, created.DeviceType, mode.Format,
-                                      D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING, D3DRTYPE_TEXTURE,
-                                      D3DFMT_A16B16G16R16F)))
-        ok = false, *why = "no 16-bit float render target with blending";
-    int quality = read_int(kFSAALevel);
-    if (ok && quality > 0) {
-        DWORD levels8 = 0, levels16 = 0;
-        d3d->CheckDeviceMultiSampleType(created.AdapterOrdinal, created.DeviceType, D3DFMT_A8R8G8B8, windowed,
-                                        D3DMULTISAMPLE_NONMASKABLE, &levels8);
-        HRESULT hr = d3d->CheckDeviceMultiSampleType(created.AdapterOrdinal, created.DeviceType, D3DFMT_A16B16G16R16F, windowed,
-                                                     D3DMULTISAMPLE_NONMASKABLE, &levels16);
-        log_line("FSAA level %d: the card offers %lu quality levels in 8-bit and %lu in 16-bit float.", quality,
-                 (unsigned long)levels8, (unsigned long)levels16);
-        if (FAILED(hr) || (int)levels16 <= quality) ok = false, *why = "the card has fewer 16-bit float FSAA levels than the game's FSAA level";
-    }
-    d3d->Release();
-    return ok;
+    g_real_back = real;
+    g_frame16 = target;
+    *(IDirect3DSurface9 *volatile *)kBackBuffer = target;
+    g_frame_on = true;
+    log_line("Real HDR: the game draws its frame into a 16-bit float target, %ux%u, multisample %d quality %lu.", d.Width, d.Height,
+             (int)d.MultiSampleType, (unsigned long)d.MultiSampleQuality);
 }
 
-/* True while the game draws the world into the scene (the path is on), and while that scene is 16-bit float. */
-bool g_scene_path_on = false, g_scene_float = false;
+/* Before a device reset: the game has released kBackBuffer (our target); we release the back buffer we kept. */
+void before_reset() {
+    release(g_real_back);
+    g_frame16 = nullptr;
+    g_frame_on = false;
+}
 
 typedef void(__cdecl *CreatePostTargetsFn)();
 CreatePostTargetsFn g_create_post_targets;
 
-/* In place of the game's call from its device setup: choose the scene format, then create the targets. With the
- * scene in 16-bit float we also turn on the game's path that draws the world into the scene (kSceneEnabled): its
- * code is in speed.exe, but the game's hardware check allows it on no card, so on PC the world is otherwise always
- * drawn straight onto the 8-bit back buffer, where every highlight is cut at white. */
+/* In place of the game's call from its device setup, which comes right after the game read the back buffer into
+ * kBackBuffer and before it fills its table of render targets from it: swap in the 16-bit target, then create the
+ * post-process targets as the game does. */
 void __cdecl create_post_targets_hook() {
-    IDirect3DDevice9 *dev = *(IDirect3DDevice9 *volatile *)kDevice;
-    const char *why = "";
-    bool path_8bit = g_settings.enabled && g_settings.upgrade_scene && g_settings.path_8bit;
-    bool use_float = g_settings.enabled && g_settings.upgrade_scene && !path_8bit && dev && can_use_float(dev, &why);
-    if (path_8bit) why = "PathIn8Bit = 1, a test of the drawing path";
-    /* When creating a scene target fails, the game clears these four switches (scene drawing, bloom and their
-     * maximums) and creates no scene. We keep them to put them back before creating the targets in 8-bit. */
-    const uintptr_t switches[4] = {kSceneEnabled, kOverBright, 0x00901884, kSceneAllowed};
-    int before[4];
-    for (int i = 0; i < 4; i++) before[i] = read_int(switches[i]);
-    *(volatile DWORD *)kSceneFormat = use_float ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
-    if (use_float || path_8bit) *(volatile int *)kSceneAllowed = 1, *(volatile int *)kSceneEnabled = 1;
+    if (g_settings.enabled && g_settings.upgrade_scene) swap_back_buffer(*(IDirect3DDevice9 *volatile *)kDevice);
     g_create_post_targets();
-    IDirect3DSurface9 *scene = scene_surface();
-    if (use_float && !scene) {
-        log_line("Scene in 16-bit float: the game could not create its targets; creating them again in 8-bit.");
-        for (int i = 0; i < 4; i++) *(volatile int *)switches[i] = before[i];
-        *(volatile DWORD *)kSceneFormat = D3DFMT_A8R8G8B8;
-        g_create_post_targets();
-        scene = scene_surface();
-        use_float = false;
-        why = "creating the 16-bit float targets failed";
-    }
-    g_scene_path_on = use_float || path_8bit;
-    g_scene_float = use_float;
-    D3DSURFACE_DESC d = {};
-    if (scene) scene->GetDesc(&d);
-    log_line("Game targets created: scene %s (%ux%u format %d), FSAA level %d, scene drawing %d, bloom %d, visual treatment %d%s%s.",
-             scene ? "on" : "off", d.Width, d.Height, (int)d.Format, read_int(kFSAALevel), read_int(kSceneEnabled),
-             read_int(kOverBright), read_int(kVisualTreatment), use_float ? "" : "; scene kept in 8-bit: ", use_float ? "" : why);
-}
-
-/* The game checks its hardware maximums again at some points and would turn the scene path off; at each frame we
- * keep it on while our 16-bit float scene exists. */
-void keep_scene_path() {
-    if (!g_scene_path_on || !scene_surface() || read_int(kSceneEnabled)) return;
-    static bool told = false;
-    if (!told) log_line("The game turned the scene path off again; turning it back on.");
-    told = true;
-    *(volatile int *)kSceneAllowed = 1;
-    *(volatile int *)kSceneEnabled = 1;
+    log_line("Game targets created: FSAA level %d, bloom %d, visual treatment %d, frame in %s.", read_int(kFSAALevel), read_int(kOverBright),
+             read_int(kVisualTreatment), g_frame_on ? "16-bit float" : "8-bit");
 }
 
 /* Redirect the call to kCreatePostTargets inside kSetupDevice to our function. */
 void install() {
     g_game_known = code_matches();
-    if (!g_game_known) return log_line("Scene in 16-bit float: speed.exe is not the 1.3 we know; scene kept in 8-bit.");
-    if (!g_settings.upgrade_scene) return log_line("Scene in 16-bit float: off (UpgradeScene = 0).");
+    if (!g_game_known) return log_line("Real HDR: speed.exe is not the 1.3 we know; the frame stays in 8-bit.");
+    if (!g_settings.upgrade_scene) return log_line("Real HDR: off (UpgradeScene = 0); the frame stays in 8-bit.");
     unsigned char *code = (unsigned char *)kSetupDevice;
     for (int i = 0; i < 0x400; i++) {
         if (code[i] != 0xE8) continue;
@@ -731,13 +698,14 @@ void install() {
         *(int *)(code + i + 1) = (int)((uintptr_t)create_post_targets_hook - (uintptr_t)(code + i + 5));
         VirtualProtect(code + i + 1, 4, old, &old);
         FlushInstructionCache(GetCurrentProcess(), code + i, 5);
-        return log_line("Scene in 16-bit float: hooked the call at %p.", (void *)(code + i));
+        return log_line("Real HDR: hooked the game's device setup at %p.", (void *)(code + i));
     }
-    log_line("Scene in 16-bit float: the call that creates the game's targets was not found; scene kept in 8-bit.");
+    log_line("Real HDR: the game's device setup was not found; the frame stays in 8-bit.");
 }
 } // namespace mw
 
-/* The game's scene, copied at Present into a 16-bit float texture shared with Direct3D 11. */
+/* The world in 16-bit float, copied from the game's frame target into a texture shared with Direct3D 11: before the
+ * bloom, while the target holds the world (after it, the game's post passes draw over it), or at Present. */
 struct Scene {
     IDirect3DTexture9 *shared9 = nullptr;
     IDirect3DSurface9 *shared9_surface = nullptr;
@@ -756,14 +724,12 @@ void release_scene9() {
     g_scene.width = g_scene.height = 0;
 }
 
-/* Copy the game's scene into the shared texture, when it is in 16-bit float. True when copied. */
+/* Copy the game's 16-bit frame target into the shared texture (resolving its multisampling). True when copied. */
 bool copy_scene9(IDirect3DDevice9 *dev) {
-    if (g_scene.failed || !dev) return false;
-    IDirect3DSurface9 *src = mw::scene_surface();
-    if (!src) return false;
+    IDirect3DSurface9 *src = mw::g_frame16;
+    if (g_scene.failed || !dev || !mw::g_frame_on || !src) return false;
     D3DSURFACE_DESC d;
     src->GetDesc(&d);
-    if (d.Format != D3DFMT_A16B16G16R16F) return false;
     if (!g_scene.shared9 || g_scene.width != d.Width || g_scene.height != d.Height) {
         release_scene9();
         HRESULT hr = create_shared_texture(dev, d.Width, d.Height, D3DFMT_A16B16G16R16F, &g_scene.shared9, &g_scene.handle);
@@ -775,124 +741,35 @@ bool copy_scene9(IDirect3DDevice9 *dev) {
         g_scene.shared9->GetSurfaceLevel(0, &g_scene.shared9_surface);
         g_scene.width = d.Width;
         g_scene.height = d.Height;
-        log_line("Real HDR: copying the game's scene, %ux%u.", d.Width, d.Height);
+        log_line("Real HDR: copying the world from the 16-bit frame, %ux%u.", d.Width, d.Height);
     }
     return SUCCEEDED(dev->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE));
 }
 
-/* True when this frame's scene was copied before the bloom was added to it. */
+/* True when this frame's world was copied before the bloom. */
 bool g_scene_copied_before_bloom = false;
 
-/* The game adds its bloom to the scene in 0x006DC040, called once per frame from 0x006DF8AB with one argument. The
- * bloom is a blurred glow: in a scene copied after it, a highlight fades out over many pixels next to a dark edge,
- * such as the sky beside a tree, and shows as a halo. So we copy the scene right before the bloom is added. */
+/* The game adds its bloom in 0x006DC040, called once per frame from 0x006DF8AB with one argument, after the world and
+ * before the post passes draw over the frame target. We copy the world right before it. */
 namespace bloom {
 const uintptr_t kCall = 0x006DF8AB, kFunction = 0x006DC040;
 
-/* Writes our copy of the scene back into the game's scene, clipped to 0..1, as an 8-bit scene would hold it. The
- * game's passes after the world (bloom, compositing, filters) were written for 8-bit images; with values above 1 some
- * surfaces came out black at fixed places in the world. They now get what they were written for, and we keep the
- * unclipped copy for the highlights. */
-namespace clip {
-IDirect3DPixelShader9 *g_shader = nullptr;
-IDirect3DStateBlock9 *g_state = nullptr;
-IDirect3DDevice9 *g_dev = nullptr;
-bool g_failed = false;
-
-/* Before a device reset: Direct3D 9 needs state blocks released, and the next frame creates them again. */
-void release() {
-    ::release(g_shader);
-    ::release(g_state);
-    g_dev = nullptr;
-}
-
-bool create(IDirect3DDevice9 *dev) {
-    if (g_dev == dev && g_shader && g_state) return true;
-    release();
-    static const char kSource[] = "sampler2D s : register(s0);\n"
-                                  "float4 main(float2 uv : TEXCOORD0) : COLOR { return saturate(tex2D(s, uv)); }\n";
-    HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
-    D3DCompileFn compile = compiler ? (D3DCompileFn)(void *)GetProcAddress(compiler, "D3DCompile") : nullptr;
-    ID3DBlob *code = nullptr, *errors = nullptr;
-    HRESULT hr = compile ? compile(kSource, sizeof kSource - 1, "clip", nullptr, nullptr, "main", "ps_2_0", 0, 0, &code, &errors) : E_FAIL;
-    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader((const DWORD *)code->GetBufferPointer(), &g_shader);
-    if (SUCCEEDED(hr)) hr = dev->CreateStateBlock(D3DSBT_ALL, &g_state);
-    if (errors) log_line("Clip shader compiler: %s", (const char *)errors->GetBufferPointer());
-    ::release(code);
-    ::release(errors);
-    if (FAILED(hr)) {
-        log_line("Clipping the scene after the world failed (0x%08lX); surfaces may draw black.", (unsigned long)hr);
-        g_failed = true;
-        release();
-        return false;
-    }
-    g_dev = dev;
-    log_line("The scene is clipped to 0..1 after the world is drawn, for the game's later passes.");
-    return true;
-}
-
-/* Draws our copy (g_scene.shared9) into the game's scene surface through saturate(), with the device's state saved
- * and put back. */
-void scene(IDirect3DDevice9 *dev) {
-    IDirect3DSurface9 *target = mw::scene_surface();
-    if (g_failed || !target || !g_scene.shared9 || !create(dev)) return;
-    IDirect3DSurface9 *old_target = nullptr, *old_depth = nullptr;
-    dev->GetRenderTarget(0, &old_target);
-    dev->GetDepthStencilSurface(&old_depth);
-    g_state->Capture();
-    dev->SetRenderTarget(0, target);
-    dev->SetDepthStencilSurface(nullptr);
-    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
-    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-    dev->SetVertexShader(nullptr);
-    dev->SetPixelShader(g_shader);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-    dev->SetTexture(0, g_scene.shared9);
-    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-    /* A full-screen quad in pixels, shifted by half a pixel so that each pixel reads its own texel. */
-    const float w = (float)g_scene.width - 0.5f, h = (float)g_scene.height - 0.5f;
-    const float quad[4][6] = {{-0.5f, -0.5f, 0, 1, 0, 0}, {w, -0.5f, 0, 1, 1, 0}, {-0.5f, h, 0, 1, 0, 1}, {w, h, 0, 1, 1, 1}};
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
-    g_state->Apply();
-    dev->SetRenderTarget(0, old_target);
-    dev->SetDepthStencilSurface(old_depth);
-    ::release(old_target);
-    ::release(old_depth);
-}
-} // namespace clip
-
 void __cdecl copy_before_bloom() {
-    if (!g_settings.enabled || !mw::g_scene_float) return;
-    IDirect3DDevice9 *dev = *(IDirect3DDevice9 *volatile *)mw::kDevice;
-    bool copied = copy_scene9(dev);
-    if (copied) clip::scene(dev);
-    g_scene_copied_before_bloom = copied && g_settings.mode == MODE_SCENE;
+    if (!g_settings.enabled || !mw::g_frame_on || g_settings.mode != MODE_SCENE) return;
+    g_scene_copied_before_bloom = copy_scene9(*(IDirect3DDevice9 *volatile *)mw::kDevice);
 }
 
-/* The call goes to a stub that saves every register and the flags, copies the scene, puts them back and jumps to the
+/* The call goes to a stub that saves every register and the flags, copies the world, puts them back and jumps to the
  * game's function, so the function finds the registers and the stack exactly as its caller left them: "pushad;
  * pushfd; call copy_before_bloom; popfd; popad; jmp kFunction". Compiled code may rely on registers that a C++
  * function in between would change. */
 void install() {
     unsigned char *call = (unsigned char *)kCall;
-    if (!mw::g_game_known) return log_line("Bloom: not speed.exe 1.3; the scene is copied at Present.");
+    if (!mw::g_game_known) return log_line("Bloom: not speed.exe 1.3; the world is copied at Present.");
     if (call[0] != 0xE8 || (uintptr_t)(call + 5) + *(const int *)(call + 1) != kFunction)
-        return log_line("Bloom: the call at %p is not the one we know; the scene is copied with its bloom.", (void *)call);
+        return log_line("Bloom: the call at %p is not the one we know; the world is copied at Present.", (void *)call);
     unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!stub) return log_line("Bloom: could not allocate the stub; the scene is copied with its bloom.");
+    if (!stub) return log_line("Bloom: could not allocate the stub; the world is copied at Present.");
     stub[0] = 0x60;                                                            // pushad
     stub[1] = 0x9C;                                                            // pushfd
     stub[2] = 0xE8;                                                            // call copy_before_bloom
@@ -906,8 +783,7 @@ void install() {
     *(int *)(call + 1) = (int)((uintptr_t)stub - (uintptr_t)(call + 5));
     VirtualProtect(call + 1, 4, old, &old);
     FlushInstructionCache(GetCurrentProcess(), call, 5);
-    log_line("Bloom: the scene is copied before the bloom is added (the call at %p goes through a stub that keeps the registers).",
-             (void *)call);
+    log_line("Bloom: the world is copied before the bloom (the call at %p goes through a stub that keeps the registers).", (void *)call);
 }
 } // namespace bloom
 
@@ -1155,8 +1031,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
 void announce_mode() {
     show_label(g_settings.mode == MODE_OFF       ? "HDR: Off"
                : g_settings.mode == MODE_STRETCH ? "HDR: Stretched"
-               : mw::g_scene_float               ? "HDR: Real"
-               : mw::g_scene_path_on             ? "HDR: test, drawing path in 8-bit (stretched)"
+               : mw::g_frame_on                  ? "HDR: Real"
                                                  : "HDR: Real not available, stretched");
 }
 
@@ -1191,7 +1066,6 @@ const Setting kTable[] = {
     {"ShadowDepth", Kind::Float, 0, 1, 2, &g_settings.shadow_depth},
     {"StretchMix", Kind::Float, 0, 1, 2, &g_settings.stretch_mix},
     {"UpgradeScene", Kind::Bool, 0, 1, 0, &g_settings.upgrade_scene},
-    {"PathIn8Bit", Kind::Bool, 0, 1, 0, &g_settings.path_8bit},
     {"HighlightPower", Kind::Float, 1, 8, 1, &g_settings.highlight_power},
 };
 
@@ -1293,7 +1167,7 @@ int32_t ASI_SETTINGS_CALL get_state(const char *id, char *reason, uint32_t size)
     const Setting *s = find(id);
     if (!s) return ASI_SETTINGS_UNKNOWN_ID;
     const char *text = "";
-    if (s->target == &g_settings.mode && g_settings.mode == MODE_SCENE && !mw::g_scene_float)
+    if (s->target == &g_settings.mode && g_settings.mode == MODE_SCENE && !mw::g_frame_on)
         text = "Real HDR is not available now, so the picture is stretched; the log says why.";
     if (reason && size) std::snprintf(reason, size, "%s", text);
     return 0;
@@ -1411,6 +1285,7 @@ void save_shader(void *shader, bool pixel) {
 }
 
 const char *target_name(IDirect3DDevice9 *dev, IDirect3DSurface9 *target) {
+    if (mw::g_frame_on && target == mw::g_frame16) return "16-bit frame";
     if (target == mw::scene_surface()) return "scene";
     if (mw::g_game_known && target == *(IDirect3DSurface9 *volatile *)0x0093E7B8) return "scene MSAA";
     IDirect3DSurface9 *back = nullptr;
@@ -1419,8 +1294,19 @@ const char *target_name(IDirect3DDevice9 *dev, IDirect3DSurface9 *target) {
     return is_back ? "back buffer" : nullptr;
 }
 
-/* After a draw: log it when it changed one of the five pixels. */
+/* Draws into the device's back buffer since the last Present, while the game's frame goes to our 16-bit target. */
+int g_back_buffer_draws = 0;
+
+int take_back_buffer_draws() { return std::exchange(g_back_buffer_draws, 0); }
+
+/* After a draw: count it when it went to the device's back buffer, and in a capture log it when it changed one of the
+ * five pixels. */
 void after_draw(IDirect3DDevice9 *dev, const char *call, UINT count) {
+    if (mw::g_frame_on) {
+        IDirect3DSurface9 *now = nullptr;
+        if (SUCCEEDED(dev->GetRenderTarget(0, &now)) && now == mw::g_real_back) g_back_buffer_draws++;
+        release(now);
+    }
     if (!g_active || !g_file) return;
     g_draws++;
     IDirect3DSurface9 *target = nullptr;
@@ -1619,11 +1505,13 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     D3DSURFACE_DESC bd;
     back->GetDesc(&bd);
     if (!ensure_size(s, bd.Width, bd.Height)) return back->Release(), false;
-    hr = dev9->StretchRect(back, nullptr, s.shared9_surface, nullptr, D3DTEXF_NONE);
+    /* The game draws its frame into our 16-bit target; a frame drawn on the back buffer itself, such as a video, is
+     * shown from there. */
+    bool from_frame16 = mw::g_frame_on && capture::take_back_buffer_draws() == 0;
+    hr = dev9->StretchRect(from_frame16 ? mw::g_frame16 : back, nullptr, s.shared9_surface, nullptr, D3DTEXF_NONE);
     back->Release();
     if (FAILED(hr)) return fail("StretchRect into the shared texture", hr), false;
-    mw::keep_scene_path();
-    ID3D11ShaderResourceView *scene = g_settings.mode == MODE_SCENE ? copy_scene(dev9) : nullptr;
+    ID3D11ShaderResourceView *scene = g_settings.mode == MODE_SCENE && from_frame16 ? copy_scene(dev9) : nullptr;
     if (s.done9) {
         s.done9->Issue(D3DISSUE_END);
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
@@ -1685,6 +1573,8 @@ CreateDeviceFn g_create_device;
 
 HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
     if (show_frame(dev, window)) return S_OK;
+    /* Shown through Direct3D 9: the game's frame is in our 16-bit target, unless it drew on the back buffer itself. */
+    if (mw::g_frame_on && capture::take_back_buffer_draws() == 0) dev->StretchRect(mw::g_frame16, nullptr, mw::g_real_back, nullptr, D3DTEXF_NONE);
     return g_present(dev, src, dst, window, dirty);
 }
 
@@ -1693,7 +1583,7 @@ HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETER
         release_size_dependent(g_out.source);
         release_scene9();
     }
-    bloom::clip::release();
+    mw::before_reset();
     return g_reset(dev, params);
 }
 
