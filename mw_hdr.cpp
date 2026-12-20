@@ -774,9 +774,97 @@ bool g_scene_copied_before_bloom = false;
 namespace bloom {
 const uintptr_t kCall = 0x006DF8AB, kFunction = 0x006DC040;
 
+/* Writes our copy of the scene back into the game's scene, clipped to 0..1, as an 8-bit scene would hold it. The
+ * game's passes after the world (bloom, compositing, filters) were written for 8-bit images; with values above 1 some
+ * surfaces came out black at fixed places in the world. They now get what they were written for, and we keep the
+ * unclipped copy for the highlights. */
+namespace clip {
+IDirect3DPixelShader9 *g_shader = nullptr;
+IDirect3DStateBlock9 *g_state = nullptr;
+IDirect3DDevice9 *g_dev = nullptr;
+bool g_failed = false;
+
+/* Before a device reset: Direct3D 9 needs state blocks released, and the next frame creates them again. */
+void release() {
+    ::release(g_shader);
+    ::release(g_state);
+    g_dev = nullptr;
+}
+
+bool create(IDirect3DDevice9 *dev) {
+    if (g_dev == dev && g_shader && g_state) return true;
+    release();
+    static const char kSource[] = "sampler2D s : register(s0);\n"
+                                  "float4 main(float2 uv : TEXCOORD0) : COLOR { return saturate(tex2D(s, uv)); }\n";
+    HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
+    D3DCompileFn compile = compiler ? (D3DCompileFn)(void *)GetProcAddress(compiler, "D3DCompile") : nullptr;
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    HRESULT hr = compile ? compile(kSource, sizeof kSource - 1, "clip", nullptr, nullptr, "main", "ps_2_0", 0, 0, &code, &errors) : E_FAIL;
+    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader((const DWORD *)code->GetBufferPointer(), &g_shader);
+    if (SUCCEEDED(hr)) hr = dev->CreateStateBlock(D3DSBT_ALL, &g_state);
+    if (errors) log_line("Clip shader compiler: %s", (const char *)errors->GetBufferPointer());
+    ::release(code);
+    ::release(errors);
+    if (FAILED(hr)) {
+        log_line("Clipping the scene after the world failed (0x%08lX); surfaces may draw black.", (unsigned long)hr);
+        g_failed = true;
+        release();
+        return false;
+    }
+    g_dev = dev;
+    log_line("The scene is clipped to 0..1 after the world is drawn, for the game's later passes.");
+    return true;
+}
+
+/* Draws our copy (g_scene.shared9) into the game's scene surface through saturate(), with the device's state saved
+ * and put back. */
+void scene(IDirect3DDevice9 *dev) {
+    IDirect3DSurface9 *target = mw::scene_surface();
+    if (g_failed || !target || !g_scene.shared9 || !create(dev)) return;
+    IDirect3DSurface9 *old_target = nullptr, *old_depth = nullptr;
+    dev->GetRenderTarget(0, &old_target);
+    dev->GetDepthStencilSurface(&old_depth);
+    g_state->Capture();
+    dev->SetRenderTarget(0, target);
+    dev->SetDepthStencilSurface(nullptr);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(g_shader);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    dev->SetTexture(0, g_scene.shared9);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+    /* A full-screen quad in pixels, shifted by half a pixel so that each pixel reads its own texel. */
+    const float w = (float)g_scene.width - 0.5f, h = (float)g_scene.height - 0.5f;
+    const float quad[4][6] = {{-0.5f, -0.5f, 0, 1, 0, 0}, {w, -0.5f, 0, 1, 1, 0}, {-0.5f, h, 0, 1, 0, 1}, {w, h, 0, 1, 1, 1}};
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
+    g_state->Apply();
+    dev->SetRenderTarget(0, old_target);
+    dev->SetDepthStencilSurface(old_depth);
+    ::release(old_target);
+    ::release(old_depth);
+}
+} // namespace clip
+
 void __cdecl copy_before_bloom() {
-    if (g_settings.enabled && g_settings.mode == MODE_SCENE)
-        g_scene_copied_before_bloom = copy_scene9(*(IDirect3DDevice9 *volatile *)mw::kDevice);
+    if (!g_settings.enabled || !mw::g_scene_float) return;
+    IDirect3DDevice9 *dev = *(IDirect3DDevice9 *volatile *)mw::kDevice;
+    bool copied = copy_scene9(dev);
+    if (copied) clip::scene(dev);
+    g_scene_copied_before_bloom = copied && g_settings.mode == MODE_SCENE;
 }
 
 /* The call goes to a stub that saves every register and the flags, copies the scene, puts them back and jumps to the
@@ -1337,6 +1425,7 @@ HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETER
         release_size_dependent(g_out.source);
         release_scene9();
     }
+    bloom::clip::release();
     return g_reset(dev, params);
 }
 
