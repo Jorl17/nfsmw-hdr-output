@@ -768,26 +768,37 @@ bool g_scene_copied_before_bloom = false;
  * such as the sky beside a tree, and shows as a halo. So we copy the scene right before the bloom is added. */
 namespace bloom {
 const uintptr_t kCall = 0x006DF8AB, kFunction = 0x006DC040;
-typedef void(__cdecl *BloomFn)(int);
-BloomFn g_original;
 
-void __cdecl hook(int argument) {
+void __cdecl copy_before_bloom() {
     if (g_settings.enabled && g_settings.mode == MODE_SCENE)
         g_scene_copied_before_bloom = copy_scene9(*(IDirect3DDevice9 *volatile *)mw::kDevice);
-    g_original(argument);
 }
 
+/* The call goes to a stub that saves every register and the flags, copies the scene, puts them back and jumps to the
+ * game's function, so the function finds the registers and the stack exactly as its caller left them: "pushad;
+ * pushfd; call copy_before_bloom; popfd; popad; jmp kFunction". Compiled code may rely on registers that a C++
+ * function in between would change. */
 void install() {
     unsigned char *call = (unsigned char *)kCall;
     if (call[0] != 0xE8 || (uintptr_t)(call + 5) + *(const int *)(call + 1) != kFunction)
         return log_line("Bloom: the call at %p is not the one we know; the scene is copied with its bloom.", (void *)call);
-    g_original = (BloomFn)kFunction;
+    unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub) return log_line("Bloom: could not allocate the stub; the scene is copied with its bloom.");
+    stub[0] = 0x60;                                                            // pushad
+    stub[1] = 0x9C;                                                            // pushfd
+    stub[2] = 0xE8;                                                            // call copy_before_bloom
+    *(int *)(stub + 3) = (int)((uintptr_t)copy_before_bloom - (uintptr_t)(stub + 7));
+    stub[7] = 0x9D;                                                            // popfd
+    stub[8] = 0x61;                                                            // popad
+    stub[9] = 0xE9;                                                            // jmp kFunction
+    *(int *)(stub + 10) = (int)(kFunction - (uintptr_t)(stub + 14));
     DWORD old;
     VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old);
-    *(int *)(call + 1) = (int)((uintptr_t)hook - (uintptr_t)(call + 5));
+    *(int *)(call + 1) = (int)((uintptr_t)stub - (uintptr_t)(call + 5));
     VirtualProtect(call + 1, 4, old, &old);
     FlushInstructionCache(GetCurrentProcess(), call, 5);
-    log_line("Bloom: the scene is copied before the bloom is added (hooked the call at %p).", (void *)call);
+    log_line("Bloom: the scene is copied before the bloom is added (the call at %p goes through a stub that keeps the registers).",
+             (void *)call);
 }
 } // namespace bloom
 
