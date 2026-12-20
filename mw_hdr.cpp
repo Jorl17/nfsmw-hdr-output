@@ -67,6 +67,10 @@ struct Settings {
     float paper_white_nits = 0.0f; // 0: Windows' SDR content brightness for the display
     float peak_nits = 0.0f;        // 0: the peak brightness the display reports to Windows
     float highlight_power = 4.0f;
+    bool scene_colour = true;      // highlights take their colour from the 16-bit scene, not from the clipped picture
+    float saturation = 0.0f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
+    float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
+    int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8;
 };
 Settings g_settings;
 
@@ -97,6 +101,12 @@ void read_settings() {
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
+    g_settings.scene_colour = GetPrivateProfileIntA("HDR", "SceneColour", 1, ini) != 0;
+    g_settings.saturation = std::clamp(ini_float(ini, "Saturation", g_settings.saturation), 0.0f, 1.0f);
+    g_settings.shadow_depth = std::clamp(ini_float(ini, "ShadowDepth", g_settings.shadow_depth), 0.0f, 1.0f);
+    g_settings.saturation_key = (int)GetPrivateProfileIntA("HDR", "SaturationKey", VK_F10, ini);
+    g_settings.shadow_key = (int)GetPrivateProfileIntA("HDR", "ShadowKey", VK_F11, ini);
+    g_settings.colour_key = (int)GetPrivateProfileIntA("HDR", "SceneColourKey", VK_F8, ini);
 }
 
 const char kShader[] = R"(
@@ -106,7 +116,10 @@ Texture2D<float4> ratio_mid : register(t2);
 Texture2D<float4> ratio_high : register(t3);
 Texture2D<float4> fit_state : register(t4);
 SamplerState point_sampler : register(s0);
-cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float pad; };
+cbuffer Tone : register(b0) {
+    float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float pad;
+    float scene_colour; float saturation; float shadow_depth; float pad2;
+};
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -171,21 +184,40 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (use_scene > 2.5) return float4(c * paper, 1.0);                     // off: the SDR picture unchanged
     if (use_scene > 1.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
     float4 fit = fit_state.SampleLevel(point_sampler, float2(0.5, 0.5), 0);
+    float3 base = c;
     if (use_scene > 0.5 && has_scene > 0.5 && fit.z > 0.5) {
         // Real HDR: the game's curve (see ps_fit), continued past white. A bright pixel shows as bright as that curve
-        // says, up to the peak. Midtones and colours stay as the game made them.
+        // says, up to the peak. Midtones stay as the game made them.
         float p = fit.y, log_c = fit.x;
-        float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0));
+        float3 sc = max(scene.Sample(point_sampler, uv).rgb, 0.0);
+        float yh = luma(sc);
         float wanted = exp(log_c + p * log(max(yh, 1e-5)));
         float w = smoothstep(0.6, 0.95, ys);
         // A soft shoulder: the extra brightness approaches the peak gradually instead of being cut off at it.
         float extra = max(wanted / max(ys, 1e-4) - 1.0, 0.0), room = top - 1.0;
         gain = lerp(1.0, 1.0 + room * extra / (extra + room), w);
+        // The picture clips each colour channel at white, so a bright red is near white there. The scene keeps the
+        // colour: through the same curve per channel, at the brightness of the picture, blended in with the highlights.
+        if (scene_colour > 0.5) {
+            float3 wanted3 = exp(log_c) * pow(max(sc, 1e-5), p);
+            float3 scene_hue = wanted3 / max(luma(wanted3), 1e-5), picture_hue = c / max(ys, 1e-5);
+            base = lerp(picture_hue, scene_hue, w) * ys;
+        }
     } else {
         // Stretched: expand the SDR picture.
         gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
     }
-    return float4(c * paper * gain, 1.0);
+    float3 hdr = base * gain;
+    // Deeper darks: below a mid grey, each pixel is darkened by (luma / pivot)^shadow_depth, which is 1 at the pivot,
+    // so the midtones and highlights stay as they are.
+    const float pivot = 0.18;
+    float y = luma(hdr);
+    if (shadow_depth > 0.0 && y < pivot) hdr *= pow(max(y, 1e-6) / pivot, shadow_depth);
+    // Saturation: colours pushed away from grey at the same brightness. In scRGB a channel may go below 0, which is a
+    // colour outside the SDR range that an HDR display can show.
+    y = luma(hdr);
+    hdr = y + (hdr - y) * (1.0 + saturation);
+    return float4(hdr * paper, 1.0);
 }
 )";
 
@@ -467,7 +499,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     sampler.MaxLOD = D3D11_FLOAT32_MAX; // the ratios are read from the last mip level
     g_out.dev11->CreateSamplerState(&sampler, &g_out.sampler);
     D3D11_BUFFER_DESC buffer = {};
-    buffer.ByteWidth = 32;
+    buffer.ByteWidth = 48;
     buffer.Usage = D3D11_USAGE_DYNAMIC;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -922,6 +954,10 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
         g_out.last_fit_time = now;
         tone[6] = (float)(1.0 - std::exp(-std::min(seconds, 1.0) / 0.5));
         tone[7] = 0.0f;
+        tone[8] = g_settings.scene_colour ? 1.0f : 0.0f;
+        tone[9] = g_settings.saturation;
+        tone[10] = g_settings.shadow_depth;
+        tone[11] = 0.0f;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -998,15 +1034,19 @@ struct Setting {
     const char *key; // the key in [HDR]; the id is "HDR.<key>"
     Kind kind;
     float min, max;
+    int decimals;    // of a Float in the ini and the interface
     void *target;
 };
 
 const Setting kTable[] = {
-    {"Mode", Kind::Int, 0, 3, &g_settings.mode},
-    {"PaperWhiteNits", Kind::Float, 0, 1000, &g_settings.paper_white_nits},
-    {"PeakNits", Kind::Float, 0, 4000, &g_settings.peak_nits},
-    {"UpgradeScene", Kind::Bool, 0, 1, &g_settings.upgrade_scene},
-    {"HighlightPower", Kind::Float, 1, 8, &g_settings.highlight_power},
+    {"Mode", Kind::Int, 0, 3, 0, &g_settings.mode},
+    {"PaperWhiteNits", Kind::Float, 0, 1000, 0, &g_settings.paper_white_nits},
+    {"PeakNits", Kind::Float, 0, 4000, 0, &g_settings.peak_nits},
+    {"SceneColour", Kind::Bool, 0, 1, 0, &g_settings.scene_colour},
+    {"Saturation", Kind::Float, 0, 1, 2, &g_settings.saturation},
+    {"ShadowDepth", Kind::Float, 0, 1, 2, &g_settings.shadow_depth},
+    {"UpgradeScene", Kind::Bool, 0, 1, 0, &g_settings.upgrade_scene},
+    {"HighlightPower", Kind::Float, 1, 8, 1, &g_settings.highlight_power},
 };
 
 const Setting *find(const char *id) {
@@ -1019,8 +1059,7 @@ const Setting *find(const char *id) {
 void format(const Setting &s, char *text, size_t size) {
     if (s.kind == Kind::Bool) std::snprintf(text, size, "%d", *(bool *)s.target ? 1 : 0);
     else if (s.kind == Kind::Int) std::snprintf(text, size, "%d", *(int *)s.target);
-    else if (s.key[0] == 'H') std::snprintf(text, size, "%.1f", *(float *)s.target);
-    else std::snprintf(text, size, "%d", (int)std::lround(*(float *)s.target));
+    else std::snprintf(text, size, "%.*f", s.decimals, *(float *)s.target);
 }
 
 struct Subscriber {
@@ -1064,6 +1103,13 @@ int32_t ASI_SETTINGS_CALL set(const char *id, const char *value) {
     log_line("Settings: %s = %s, changed in the game%s.", s->key, text, written ? "" : " (could not write the ini)");
     if (s->target == &g_settings.mode) announce_mode();
     else if (s->target == &g_settings.paper_white_nits || s->target == &g_settings.peak_nits) announce_brightness();
+    else if (s->target == &g_settings.scene_colour)
+        show_label(g_settings.scene_colour ? "HDR highlight colour: from the scene" : "HDR highlight colour: from the picture");
+    else if (s->target == &g_settings.saturation || s->target == &g_settings.shadow_depth) {
+        char label[96];
+        std::snprintf(label, sizeof label, "HDR saturation %.0f%%, shadow depth %.1f", g_settings.saturation * 100, g_settings.shadow_depth);
+        show_label(label);
+    }
     notify(id);
     return ASI_SETTINGS_OK;
 }
@@ -1118,12 +1164,31 @@ void toggle() {
     menu::notify("HDR.Mode");
 }
 
-void check_toggle_key() {
-    static bool was_down = false;
-    bool down = (GetAsyncKeyState(g_settings.toggle_key) & 0x8000) != 0;
-    if (down == was_down) return;
+/* True once when `key` goes down while the game window is in front. `was_down` keeps the key's last state. */
+bool pressed(int key, bool &was_down) {
+    bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
+    if (down == was_down) return false;
     was_down = down;
-    if (down && g_out.window && GetForegroundWindow() == GetAncestor(g_out.window, GA_ROOT)) toggle();
+    return down && g_out.window && GetForegroundWindow() == GetAncestor(g_out.window, GA_ROOT);
+}
+
+/* Sets a float setting to the next of `steps` after its value, back to the first after the last. */
+void step(const char *id, float value, const float *steps, int count) {
+    int next = 0;
+    while (next < count && steps[next] <= value + 1e-3f) next++;
+    char text[16];
+    std::snprintf(text, sizeof text, "%.2f", steps[next < count ? next : 0]);
+    menu::set(id, text);
+}
+
+void check_toggle_key() {
+    static bool mode_down = false, saturation_down = false, shadow_down = false, colour_down = false;
+    static const float kSaturationSteps[] = {0.0f, 0.1f, 0.2f, 0.3f, 0.5f};
+    static const float kShadowSteps[] = {0.0f, 0.2f, 0.4f, 0.6f, 0.8f};
+    if (pressed(g_settings.toggle_key, mode_down)) toggle();
+    if (pressed(g_settings.saturation_key, saturation_down)) step("HDR.Saturation", g_settings.saturation, kSaturationSteps, 5);
+    if (pressed(g_settings.shadow_key, shadow_down)) step("HDR.ShadowDepth", g_settings.shadow_depth, kShadowSteps, 5);
+    if (pressed(g_settings.colour_key, colour_down)) menu::set("HDR.SceneColour", g_settings.scene_colour ? "0" : "1");
 }
 
 /* Returns true when we showed the frame, so Direct3D 9 must not. */
