@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
+#include <utility>
 #include "asi_settings.h"
 
 namespace {
@@ -682,29 +683,67 @@ void release_scene9() {
     g_scene.width = g_scene.height = 0;
 }
 
-/* Copy the game's scene, when it is in 16-bit float, and return its view in Direct3D 11. The caller waits for the
- * copy with the query that also waits for the frame. */
-ID3D11ShaderResourceView *copy_scene(IDirect3DDevice9 *dev) {
-    if (g_scene.failed) return nullptr;
+/* Copy the game's scene into the shared texture, when it is in 16-bit float. True when copied. */
+bool copy_scene9(IDirect3DDevice9 *dev) {
+    if (g_scene.failed || !dev) return false;
     IDirect3DSurface9 *src = mw::scene_surface();
-    if (!src) return nullptr;
+    if (!src) return false;
     D3DSURFACE_DESC d;
     src->GetDesc(&d);
-    if (d.Format != D3DFMT_A16B16G16R16F) return nullptr;
+    if (d.Format != D3DFMT_A16B16G16R16F) return false;
     if (!g_scene.shared9 || g_scene.width != d.Width || g_scene.height != d.Height) {
         release_scene9();
         HRESULT hr = create_shared_texture(dev, d.Width, d.Height, D3DFMT_A16B16G16R16F, &g_scene.shared9, &g_scene.handle);
         if (FAILED(hr)) {
             log_line("Real HDR off: creating the shared scene texture failed (0x%08lX); using the stretched picture.", (unsigned long)hr);
             g_scene.failed = true;
-            return nullptr;
+            return false;
         }
         g_scene.shared9->GetSurfaceLevel(0, &g_scene.shared9_surface);
         g_scene.width = d.Width;
         g_scene.height = d.Height;
         log_line("Real HDR: copying the game's scene, %ux%u.", d.Width, d.Height);
     }
-    if (FAILED(dev->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE))) return nullptr;
+    return SUCCEEDED(dev->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE));
+}
+
+/* True when this frame's scene was copied before the bloom was added to it. */
+bool g_scene_copied_before_bloom = false;
+
+/* The game adds its bloom to the scene in 0x006DC040, called once per frame from 0x006DF8AB with one argument. The
+ * bloom is a blurred glow: in a scene copied after it, a highlight fades out over many pixels next to a dark edge,
+ * such as the sky beside a tree, and shows as a halo. So we copy the scene right before the bloom is added. */
+namespace bloom {
+const uintptr_t kCall = 0x006DF8AB, kFunction = 0x006DC040;
+typedef void(__cdecl *BloomFn)(int);
+BloomFn g_original;
+
+void __cdecl hook(int argument) {
+    if (g_settings.enabled && g_settings.mode == MODE_SCENE)
+        g_scene_copied_before_bloom = copy_scene9(*(IDirect3DDevice9 *volatile *)mw::kDevice);
+    g_original(argument);
+}
+
+void install() {
+    unsigned char *call = (unsigned char *)kCall;
+    if (call[0] != 0xE8 || (uintptr_t)(call + 5) + *(const int *)(call + 1) != kFunction)
+        return log_line("Bloom: the call at %p is not the one we know; the scene is copied with its bloom.", (void *)call);
+    g_original = (BloomFn)kFunction;
+    DWORD old;
+    VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old);
+    *(int *)(call + 1) = (int)((uintptr_t)hook - (uintptr_t)(call + 5));
+    VirtualProtect(call + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    log_line("Bloom: the scene is copied before the bloom is added (hooked the call at %p).", (void *)call);
+}
+} // namespace bloom
+
+/* The scene of this frame in Direct3D 11: copied before the bloom when the game drew one, otherwise now (with the
+ * bloom, when the bloom is off or the hook is not in place). The caller waits for the copy with the query that also
+ * waits for the frame. */
+ID3D11ShaderResourceView *copy_scene(IDirect3DDevice9 *dev) {
+    bool copied = std::exchange(g_scene_copied_before_bloom, false) || copy_scene9(dev);
+    if (!copied) return nullptr;
     if (g_scene.handle != g_scene.opened_handle) {
         release(g_scene.view);
         release(g_scene.tex11);
@@ -1304,6 +1343,7 @@ void install() {
     g_create9 = (Create9Fn)hook_code((void *)GetProcAddress(d3d9, "Direct3DCreate9"), (void *)create9_hook);
     if (!g_create9) return log_line("HDR output off: Direct3DCreate9 in d3d9.dll does not start with the hot-patch prologue.");
     mw::install();
+    if (g_settings.upgrade_scene) bloom::install();
     log_line("Waiting for the Direct3D 9 device.");
 }
 
