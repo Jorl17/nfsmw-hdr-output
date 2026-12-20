@@ -71,6 +71,7 @@ struct Settings {
     float saturation = 0.0f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
     float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
     float stretch_mix = 0.5f;      // 0 to 1: in real mode, each pixel gets at least this part of the stretched boost
+    int capture_frame = 0;         // test: start a capture by itself at this frame (0: only with the capture key)
     bool path_8bit = false;        // test: the scene drawing path with the game's 8-bit scene, to tell the path from the format
     int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
 };
@@ -112,6 +113,7 @@ void read_settings() {
     g_settings.stretch_mix = std::clamp(ini_float(ini, "StretchMix", g_settings.stretch_mix), 0.0f, 1.0f);
     g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
     g_settings.path_8bit = GetPrivateProfileIntA("HDR", "PathIn8Bit", 0, ini) != 0;
+    g_settings.capture_frame = (int)GetPrivateProfileIntA("Test", "CaptureFrame", 0, ini);
 }
 
 const char kShader[] = R"(
@@ -598,15 +600,27 @@ const uintptr_t kSetupDevice = 0x006BD7C0;         // calls kCreatePostTargets
 const uintptr_t kFormatReads[2] = {0x006C3000, 0x006C309D};
 const unsigned char kFormatReadCode[2][6] = {{0x8B, 0x15, 0xE8, 0x9A, 0x8F, 0x00}, {0x8B, 0x0D, 0xE8, 0x9A, 0x8F, 0x00}};
 
+/* Whether `size` bytes at `address` are committed and readable: the game's code and data are there only in speed.exe. */
+bool readable(uintptr_t address, size_t size) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void *)address, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return false;
+    return address + size <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+}
+
 bool code_matches() {
+    if (!readable(kFormatReads[0], 0x100) || !readable(kSceneFormat, 4)) return false;
     for (int i = 0; i < 2; i++)
         if (std::memcmp((const void *)kFormatReads[i], kFormatReadCode[i], 6) != 0) return false;
     return *(const DWORD *)kSceneFormat == D3DFMT_A8R8G8B8;
 }
 
-int read_int(uintptr_t at) { return *(volatile int *)at; }
+bool readable(uintptr_t address, size_t size);
+/* True once install() found the code of speed.exe 1.3 at its addresses; the game's globals are read only then. */
+bool g_game_known = false;
+int read_int(uintptr_t at) { return g_game_known && readable(at, 4) ? *(volatile int *)at : -1; }
 
-IDirect3DSurface9 *scene_surface() { return *(IDirect3DSurface9 *volatile *)kSceneSurface; }
+IDirect3DSurface9 *scene_surface() { return g_game_known ? *(IDirect3DSurface9 *volatile *)kSceneSurface : nullptr; }
 
 /* Whether the game's device can render the scene in 16-bit float at the multisampling the game asks for, and blend
  * into it (the bloom is added to the scene with blending). With FSAA on, the game multisamples its device and the
@@ -703,8 +717,9 @@ void keep_scene_path() {
 
 /* Redirect the call to kCreatePostTargets inside kSetupDevice to our function. */
 void install() {
+    g_game_known = code_matches();
+    if (!g_game_known) return log_line("Scene in 16-bit float: speed.exe is not the 1.3 we know; scene kept in 8-bit.");
     if (!g_settings.upgrade_scene) return log_line("Scene in 16-bit float: off (UpgradeScene = 0).");
-    if (!code_matches()) return log_line("Scene in 16-bit float: speed.exe is not the 1.3 we know; scene kept in 8-bit.");
     unsigned char *code = (unsigned char *)kSetupDevice;
     for (int i = 0; i < 0x400; i++) {
         if (code[i] != 0xE8) continue;
@@ -873,6 +888,7 @@ void __cdecl copy_before_bloom() {
  * function in between would change. */
 void install() {
     unsigned char *call = (unsigned char *)kCall;
+    if (!mw::g_game_known) return log_line("Bloom: not speed.exe 1.3; the scene is copied at Present.");
     if (call[0] != 0xE8 || (uintptr_t)(call + 5) + *(const int *)(call + 1) != kFunction)
         return log_line("Bloom: the call at %p is not the one we know; the scene is copied with its bloom.", (void *)call);
     unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -1315,6 +1331,8 @@ void step(const char *id, float value, const float *steps, int count) {
     menu::set(id, text);
 }
 
+void *hook_code(void *function, void *hook);
+
 /* Draw capture, for finding which draw call of the game gives a pixel a wrong value. The capture key (F6) records
  * the next frame: after every draw call into the game's scene, its multisampled render target or the back buffer, we
  * read five pixels (the centre of the screen and four points a tenth of the screen around it) and log each draw that
@@ -1394,7 +1412,7 @@ void save_shader(void *shader, bool pixel) {
 
 const char *target_name(IDirect3DDevice9 *dev, IDirect3DSurface9 *target) {
     if (target == mw::scene_surface()) return "scene";
-    if (target == *(IDirect3DSurface9 *volatile *)0x0093E7B8) return "scene MSAA";
+    if (mw::g_game_known && target == *(IDirect3DSurface9 *volatile *)0x0093E7B8) return "scene MSAA";
     IDirect3DSurface9 *back = nullptr;
     bool is_back = SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) && back == target;
     release(back);
@@ -1503,21 +1521,18 @@ HRESULT STDMETHODCALLTYPE draw_indexed_up_hook(IDirect3DDevice9 *dev, D3DPRIMITI
     return hr;
 }
 
-void patch(void **vt, int index, void *hook, void **original) {
-    if (vt[index] == hook) return;
-    *original = vt[index];
-    DWORD old;
-    VirtualProtect(&vt[index], sizeof(void *), PAGE_READWRITE, &old);
-    vt[index] = hook;
-    VirtualProtect(&vt[index], sizeof(void *), old, &old);
-}
-
+/* The draw methods are hooked in their code: d3d9.dll keeps a method table per device and may give a device another
+ * one, so a hook in the table can be bypassed. Once, for every later device too. */
 void install(IDirect3DDevice9 *dev) {
+    if (g_draw || g_draw_indexed || g_draw_up || g_draw_indexed_up) return;
     void **vt = *(void ***)dev;
-    patch(vt, VT_DRAW_PRIMITIVE, (void *)draw_hook, (void **)&g_draw);
-    patch(vt, VT_DRAW_INDEXED_PRIMITIVE, (void *)draw_indexed_hook, (void **)&g_draw_indexed);
-    patch(vt, VT_DRAW_PRIMITIVE_UP, (void *)draw_up_hook, (void **)&g_draw_up);
-    patch(vt, VT_DRAW_INDEXED_PRIMITIVE_UP, (void *)draw_indexed_up_hook, (void **)&g_draw_indexed_up);
+    g_draw = (DrawPrimitiveFn)hook_code(vt[VT_DRAW_PRIMITIVE], (void *)draw_hook);
+    g_draw_indexed = (DrawIndexedPrimitiveFn)hook_code(vt[VT_DRAW_INDEXED_PRIMITIVE], (void *)draw_indexed_hook);
+    g_draw_up = (DrawPrimitiveUPFn)hook_code(vt[VT_DRAW_PRIMITIVE_UP], (void *)draw_up_hook);
+    g_draw_indexed_up = (DrawIndexedPrimitiveUPFn)hook_code(vt[VT_DRAW_INDEXED_PRIMITIVE_UP], (void *)draw_indexed_up_hook);
+    log_line("Capture hooks: DrawPrimitive %s, DrawIndexedPrimitive %s, DrawPrimitiveUP %s, DrawIndexedPrimitiveUP %s.",
+             g_draw ? "on" : "NOT HOOKED", g_draw_indexed ? "on" : "NOT HOOKED", g_draw_up ? "on" : "NOT HOOKED",
+             g_draw_indexed_up ? "on" : "NOT HOOKED");
 }
 
 /* At each Present: end a capture that ran during the frame, and start one when the key asked for it. */
@@ -1615,6 +1630,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     }
     static int frame = 0;
     if (frame == 0) announce_mode();
+    if (g_settings.capture_frame > 0 && frame == g_settings.capture_frame) capture::g_requested = true;
     if (!draw_output(s, scene, g_settings.mode)) return false;
     frame++;
     /* The first frame, then every ten seconds, whatever the frame rate. */
@@ -1638,20 +1654,28 @@ enum { VT_CREATE_TEXTURE = 23, VT_RESET = 16, VT_PRESENT = 17, VT_CREATE_DEVICE 
 
 const unsigned char kHotPatch[] = {0x8b, 0xff, 0x55, 0x8b, 0xec};
 
+/* Hooks a function in its code: its first instructions move into a trampoline, which the returned pointer calls, and
+ * a jump to `hook` takes their place. Two beginnings are known: the hot-patch prologue "mov edi, edi; push ebp; mov
+ * ebp, esp" (5 bytes), and "push imm8; mov eax, imm32" (7 bytes), with which some of d3d9.dll's methods start. Neither
+ * holds a relative address, so they run unchanged from the trampoline. Returns null for any other beginning. */
 void *hook_code(void *function, void *hook) {
     unsigned char *target = (unsigned char *)function;
-    if (std::memcmp(target, kHotPatch, sizeof kHotPatch) != 0) return nullptr;
+    size_t size = 0;
+    if (std::memcmp(target, kHotPatch, sizeof kHotPatch) == 0) size = 5;
+    else if (target[0] == 0x6a && target[2] == 0xb8) size = 7;
+    if (!size) return nullptr;
     unsigned char *tramp = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!tramp) return nullptr;
-    std::memcpy(tramp, target, sizeof kHotPatch);
-    tramp[5] = 0xe9;
-    *(int *)(tramp + 6) = (int)((target + 5) - (tramp + 10));
+    std::memcpy(tramp, target, size);
+    tramp[size] = 0xe9;
+    *(int *)(tramp + size + 1) = (int)((target + size) - (tramp + size + 5));
     DWORD old;
-    VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &old);
+    VirtualProtect(target, size, PAGE_EXECUTE_READWRITE, &old);
     target[0] = 0xe9;
     *(int *)(target + 1) = (int)((unsigned char *)hook - (target + 5));
-    VirtualProtect(target, 5, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    for (size_t i = 5; i < size; i++) target[i] = 0x90;
+    VirtualProtect(target, size, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, size);
     return tramp;
 }
 
