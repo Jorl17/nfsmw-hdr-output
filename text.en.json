@@ -22,6 +22,8 @@
   "shadows.description": "Deepens the darks below the midtones, which the game's colour filter lifts towards grey. Midtones and highlights stay as they are. F11 steps through 0, 0.2, 0.4, 0.6 and 0.8.",
   "upgrade": "Real HDR Rendering",
   "upgrade.description": "Draws the world into a 16-bit image so the game's highlights survive, using a render path the PC version has but never turns on. Off draws as the original game. Applies after a restart.",
+  "path8": "Draw Path In 8-bit (Test)",
+  "path8.description": "A test: the game draws the world through the same path as Real HDR Rendering, but into its normal 8-bit image. If something looks wrong with this on too, the path causes it; if not, the 16-bit format does. Real HDR is not available while it is on. Applies after a restart.",
   "power": "Stretch Highlight Power",
   "power.description": "Stretched mode only: how much the stretching keeps to the highlights; higher leaves more of the picture at paper white."
 }

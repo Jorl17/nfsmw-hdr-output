@@ -69,6 +69,12 @@
       "apply": "restart", "storage": "native"
     },
     {
+      "id": "HDR.PathIn8Bit", "type": "bool", "default": 0,
+      "label": "@path8", "description": "@path8.description",
+      "apply": "restart", "storage": "native",
+      "enabledIf": { "setting": "HDR.UpgradeScene", "equals": 1 }
+    },
+    {
       "id": "HDR.HighlightPower", "type": "float", "default": 4.0,
       "min": 1.0, "max": 8.0, "step": 0.5, "decimals": 1,
       "label": "@power", "description": "@power.description",

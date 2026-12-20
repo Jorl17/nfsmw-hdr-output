@@ -71,6 +71,7 @@ struct Settings {
     float saturation = 0.0f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
     float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
     float stretch_mix = 0.5f;      // 0 to 1: in real mode, each pixel gets at least this part of the stretched boost
+    bool path_8bit = false;        // test: the scene drawing path with the game's 8-bit scene, to tell the path from the format
     int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
 };
 Settings g_settings;
@@ -110,6 +111,7 @@ void read_settings() {
     g_settings.colour_key = (int)GetPrivateProfileIntA("HDR", "SceneColourKey", VK_F8, ini);
     g_settings.stretch_mix = std::clamp(ini_float(ini, "StretchMix", g_settings.stretch_mix), 0.0f, 1.0f);
     g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
+    g_settings.path_8bit = GetPrivateProfileIntA("HDR", "PathIn8Bit", 0, ini) != 0;
 }
 
 const char kShader[] = R"(
@@ -645,8 +647,8 @@ bool can_use_float(IDirect3DDevice9 *dev, const char **why) {
     return ok;
 }
 
-/* True while the scene is our 16-bit float one and the game draws the world into it. */
-bool g_scene_path_on = false;
+/* True while the game draws the world into the scene (the path is on), and while that scene is 16-bit float. */
+bool g_scene_path_on = false, g_scene_float = false;
 
 typedef void(__cdecl *CreatePostTargetsFn)();
 CreatePostTargetsFn g_create_post_targets;
@@ -658,14 +660,16 @@ CreatePostTargetsFn g_create_post_targets;
 void __cdecl create_post_targets_hook() {
     IDirect3DDevice9 *dev = *(IDirect3DDevice9 *volatile *)kDevice;
     const char *why = "";
-    bool use_float = g_settings.enabled && g_settings.upgrade_scene && dev && can_use_float(dev, &why);
+    bool path_8bit = g_settings.enabled && g_settings.upgrade_scene && g_settings.path_8bit;
+    bool use_float = g_settings.enabled && g_settings.upgrade_scene && !path_8bit && dev && can_use_float(dev, &why);
+    if (path_8bit) why = "PathIn8Bit = 1, a test of the drawing path";
     /* When creating a scene target fails, the game clears these four switches (scene drawing, bloom and their
      * maximums) and creates no scene. We keep them to put them back before creating the targets in 8-bit. */
     const uintptr_t switches[4] = {kSceneEnabled, kOverBright, 0x00901884, kSceneAllowed};
     int before[4];
     for (int i = 0; i < 4; i++) before[i] = read_int(switches[i]);
     *(volatile DWORD *)kSceneFormat = use_float ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
-    if (use_float) *(volatile int *)kSceneAllowed = 1, *(volatile int *)kSceneEnabled = 1;
+    if (use_float || path_8bit) *(volatile int *)kSceneAllowed = 1, *(volatile int *)kSceneEnabled = 1;
     g_create_post_targets();
     IDirect3DSurface9 *scene = scene_surface();
     if (use_float && !scene) {
@@ -677,7 +681,8 @@ void __cdecl create_post_targets_hook() {
         use_float = false;
         why = "creating the 16-bit float targets failed";
     }
-    g_scene_path_on = use_float;
+    g_scene_path_on = use_float || path_8bit;
+    g_scene_float = use_float;
     D3DSURFACE_DESC d = {};
     if (scene) scene->GetDesc(&d);
     log_line("Game targets created: scene %s (%ux%u format %d), FSAA level %d, scene drawing %d, bloom %d, visual treatment %d%s%s.",
@@ -1046,7 +1051,8 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
 void announce_mode() {
     show_label(g_settings.mode == MODE_OFF       ? "HDR: Off"
                : g_settings.mode == MODE_STRETCH ? "HDR: Stretched"
-               : mw::g_scene_path_on             ? "HDR: Real"
+               : mw::g_scene_float               ? "HDR: Real"
+               : mw::g_scene_path_on             ? "HDR: test, drawing path in 8-bit (stretched)"
                                                  : "HDR: Real not available, stretched");
 }
 
@@ -1081,6 +1087,7 @@ const Setting kTable[] = {
     {"ShadowDepth", Kind::Float, 0, 1, 2, &g_settings.shadow_depth},
     {"StretchMix", Kind::Float, 0, 1, 2, &g_settings.stretch_mix},
     {"UpgradeScene", Kind::Bool, 0, 1, 0, &g_settings.upgrade_scene},
+    {"PathIn8Bit", Kind::Bool, 0, 1, 0, &g_settings.path_8bit},
     {"HighlightPower", Kind::Float, 1, 8, 1, &g_settings.highlight_power},
 };
 
@@ -1182,7 +1189,7 @@ int32_t ASI_SETTINGS_CALL get_state(const char *id, char *reason, uint32_t size)
     const Setting *s = find(id);
     if (!s) return ASI_SETTINGS_UNKNOWN_ID;
     const char *text = "";
-    if (s->target == &g_settings.mode && g_settings.mode == MODE_SCENE && !mw::g_scene_path_on)
+    if (s->target == &g_settings.mode && g_settings.mode == MODE_SCENE && !mw::g_scene_float)
         text = "Real HDR is not available now, so the picture is stretched; the log says why.";
     if (reason && size) std::snprintf(reason, size, "%s", text);
     return 0;
