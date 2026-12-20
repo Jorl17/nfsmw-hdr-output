@@ -70,7 +70,8 @@ struct Settings {
     bool scene_colour = true;      // highlights take their colour from the 16-bit scene, not from the clipped picture
     float saturation = 0.0f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
     float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
-    int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8;
+    float stretch_mix = 0.5f;      // 0 to 1: in real mode, each pixel gets at least this part of the stretched boost
+    int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
 };
 Settings g_settings;
 
@@ -107,6 +108,8 @@ void read_settings() {
     g_settings.saturation_key = (int)GetPrivateProfileIntA("HDR", "SaturationKey", VK_F10, ini);
     g_settings.shadow_key = (int)GetPrivateProfileIntA("HDR", "ShadowKey", VK_F11, ini);
     g_settings.colour_key = (int)GetPrivateProfileIntA("HDR", "SceneColourKey", VK_F8, ini);
+    g_settings.stretch_mix = std::clamp(ini_float(ini, "StretchMix", g_settings.stretch_mix), 0.0f, 1.0f);
+    g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
 }
 
 const char kShader[] = R"(
@@ -118,8 +121,16 @@ Texture2D<float4> fit_state : register(t4);
 SamplerState point_sampler : register(s0);
 cbuffer Tone : register(b0) {
     float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float pad;
-    float scene_colour; float saturation; float shadow_depth; float pad2;
+    float scene_colour; float saturation; float shadow_depth; float stretch_mix;
 };
+
+// Not a number or infinite, read from the bits: the compiler may assume floats are finite and drop isnan() and isinf().
+bool not_finite(float4 v) { return any((asuint(v) & 0x7FFFFFFF) >= 0x7F800000); }
+bool not_finite(float3 v) { return not_finite(float4(v, 0)); }
+
+// A scene pixel that holds no usable light: not a number, infinite, or beyond the range of 16-bit float. The game's
+// shaders write such values in a few places; an 8-bit target turned them into 0 or 1, a 16-bit one keeps them.
+bool bad_scene(float3 s) { return not_finite(s) || any(abs(s) > 60000.0); }
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -138,14 +149,16 @@ float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 struct Ratios { float4 mid : SV_Target0; float4 high : SV_Target1; float4 all : SV_Target2; };
 Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
-    float yh = luma(max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0));
+    float3 s = scene.SampleLevel(point_sampler, uv, 0).rgb;
+    float bad = bad_scene(s) ? 1.0 : 0.0;
+    float yh = bad > 0.5 ? 0.0 : luma(max(s, 0.0));
     float ls = log(max(ys, 1e-5)), lh = log(max(yh, 1e-5));
     float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
     float h = (ys > 0.6 && ys < 0.95 && yh > 1e-4) ? 1.0 : 0.0;
     Ratios r;
     r.mid = float4(m * ls, m * lh, m, m * (ls - lh) * (ls - lh)); // w: for the scatter of the ratio
     r.high = float4(h * ls, h * lh, h, 0);
-    r.all = float4(ls, lh, 1, 0);
+    r.all = float4(ls, lh, 1, bad);                                // w: the share of unusable scene pixels
     return r;
 }
 
@@ -165,7 +178,8 @@ float4 ps_fit(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         if (lh_h - lh_m > 0.1) p = clamp((ls_h - ls_m) / (lh_h - lh_m), 0.5, 4.0);
     }
     float4 now = float4(ls_m - p * lh_m, p, 1.0, 0.0);
-    return last.z > 0.5 ? lerp(last, now, blend) : now;
+    if (not_finite(now)) return not_finite(last) ? float4(0, 0, 0, 0) : last;
+    return last.z > 0.5 && !not_finite(last) ? lerp(last, now, blend) : now;
 }
 
 // The on-screen label: white text at paper white on a darkened box. The label texture is bound as `frame`.
@@ -185,17 +199,23 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (use_scene > 1.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
     float4 fit = fit_state.SampleLevel(point_sampler, float2(0.5, 0.5), 0);
     float3 base = c;
-    if (use_scene > 0.5 && has_scene > 0.5 && fit.z > 0.5) {
+    float stretched = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
+    float3 scene_raw = scene.Sample(point_sampler, uv).rgb;
+    if (use_scene > 0.5 && has_scene > 0.5 && fit.z > 0.5 && !bad_scene(scene_raw)) {
         // Real HDR: the game's curve (see ps_fit), continued past white. A bright pixel shows as bright as that curve
         // says, up to the peak. Midtones stay as the game made them.
         float p = fit.y, log_c = fit.x;
-        float3 sc = max(scene.Sample(point_sampler, uv).rgb, 0.0);
+        float3 sc = max(scene_raw, 0.0);
         float yh = luma(sc);
         float wanted = exp(log_c + p * log(max(yh, 1e-5)));
         float w = smoothstep(0.6, 0.95, ys);
         // A soft shoulder: the extra brightness approaches the peak gradually instead of being cut off at it.
         float extra = max(wanted / max(ys, 1e-4) - 1.0, 0.0), room = top - 1.0;
         gain = lerp(1.0, 1.0 + room * extra / (extra + room), w);
+        // The game's glow around bright areas is in the picture but not in the scene, so next to a dark edge the
+        // scene gives no boost while the area beyond gets it, which shows as a dim ring. Part of the stretched boost,
+        // which follows the picture, fills it; the real highlights come on top.
+        gain = max(gain, lerp(1.0, stretched, stretch_mix));
         // The picture clips each colour channel at white, so a bright red is near white there. The scene keeps the
         // colour: through the same curve per channel, at the brightness of the picture, blended in with the highlights.
         if (scene_colour > 0.5) {
@@ -204,8 +224,8 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             base = lerp(picture_hue, scene_hue, w) * ys;
         }
     } else {
-        // Stretched: expand the SDR picture.
-        gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
+        // Stretched: expand the SDR picture. Also for a scene pixel without usable light.
+        gain = stretched;
     }
     float3 hdr = base * gain;
     // Deeper darks: below a mid grey, each pixel is darkened by (luma / pivot)^shadow_depth, which is 1 at the pivot,
@@ -217,6 +237,7 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     // colour outside the SDR range that an HDR display can show.
     y = luma(hdr);
     hdr = y + (hdr - y) * (1.0 + saturation);
+    if (not_finite(hdr)) hdr = c; // never show a broken value: the SDR picture instead
     return float4(hdr * paper, 1.0);
 }
 )";
@@ -846,11 +867,12 @@ void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
         read_texel(g_scene.tex11, 0, g_scene.width / 2, g_scene.height / 2, centre_scene);
         read_texel(g_out.ratio, g_out.ratio_mips - 1, 0, 0, mid);
         read_texel(g_out.ratio_high, g_out.ratio_mips - 1, 0, 0, high);
-        float fit[4] = {};
+        float fit[4] = {}, all[4] = {};
         read_texel(g_out.fit[g_out.fit_current], 0, 0, 0, fit);
+        read_texel(g_out.ratio_all, g_out.ratio_mips - 1, 0, 0, all);
         log_line("Frame %d: real HDR: curve exponent %.3f, log c %.3f; midtones share %.3f, bright areas share %.4f; "
-                 "scene centre %.3f %.3f %.3f.",
-                 frame, fit[1], fit[0], mid[2], high[2], centre_scene[0], centre_scene[1], centre_scene[2]);
+                 "unusable scene pixels %.5f; scene centre %.3f %.3f %.3f.",
+                 frame, fit[1], fit[0], mid[2], high[2], all[3], centre_scene[0], centre_scene[1], centre_scene[2]);
     }
     log_line("Frame %d: picture centre %.3f %.3f %.3f; HDR output centre %.3f %.3f %.3f (1.0 = 80 nits).", frame, picture[0], picture[1],
              picture[2], out[0], out[1], out[2]);
@@ -957,7 +979,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
         tone[8] = g_settings.scene_colour ? 1.0f : 0.0f;
         tone[9] = g_settings.saturation;
         tone[10] = g_settings.shadow_depth;
-        tone[11] = 0.0f;
+        tone[11] = g_settings.stretch_mix;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -978,6 +1000,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
         g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         g_out.ctx->GenerateMips(g_out.ratio_view);
         g_out.ctx->GenerateMips(g_out.ratio_high_view);
+        g_out.ctx->GenerateMips(g_out.ratio_all_view);
         /* Blend the new fit into the last one: read fit[current], write fit[other], then swap. */
         int other = 1 - g_out.fit_current;
         D3D11_VIEWPORT fvp = {0, 0, 1, 1, 0, 1};
@@ -1045,6 +1068,7 @@ const Setting kTable[] = {
     {"SceneColour", Kind::Bool, 0, 1, 0, &g_settings.scene_colour},
     {"Saturation", Kind::Float, 0, 1, 2, &g_settings.saturation},
     {"ShadowDepth", Kind::Float, 0, 1, 2, &g_settings.shadow_depth},
+    {"StretchMix", Kind::Float, 0, 1, 2, &g_settings.stretch_mix},
     {"UpgradeScene", Kind::Bool, 0, 1, 0, &g_settings.upgrade_scene},
     {"HighlightPower", Kind::Float, 1, 8, 1, &g_settings.highlight_power},
 };
@@ -1105,7 +1129,11 @@ int32_t ASI_SETTINGS_CALL set(const char *id, const char *value) {
     else if (s->target == &g_settings.paper_white_nits || s->target == &g_settings.peak_nits) announce_brightness();
     else if (s->target == &g_settings.scene_colour)
         show_label(g_settings.scene_colour ? "HDR highlight colour: from the scene" : "HDR highlight colour: from the picture");
-    else if (s->target == &g_settings.saturation || s->target == &g_settings.shadow_depth) {
+    else if (s->target == &g_settings.stretch_mix) {
+        char label[96];
+        std::snprintf(label, sizeof label, "HDR real with %.0f%% stretched", g_settings.stretch_mix * 100);
+        show_label(label);
+    } else if (s->target == &g_settings.saturation || s->target == &g_settings.shadow_depth) {
         char label[96];
         std::snprintf(label, sizeof label, "HDR saturation %.0f%%, shadow depth %.1f", g_settings.saturation * 100, g_settings.shadow_depth);
         show_label(label);
@@ -1182,10 +1210,12 @@ void step(const char *id, float value, const float *steps, int count) {
 }
 
 void check_toggle_key() {
-    static bool mode_down = false, saturation_down = false, shadow_down = false, colour_down = false;
+    static bool mode_down = false, saturation_down = false, shadow_down = false, colour_down = false, mix_down = false;
     static const float kSaturationSteps[] = {0.0f, 0.1f, 0.2f, 0.3f, 0.5f};
     static const float kShadowSteps[] = {0.0f, 0.2f, 0.4f, 0.6f, 0.8f};
+    static const float kMixSteps[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
     if (pressed(g_settings.toggle_key, mode_down)) toggle();
+    if (pressed(g_settings.mix_key, mix_down)) step("HDR.StretchMix", g_settings.stretch_mix, kMixSteps, 5);
     if (pressed(g_settings.saturation_key, saturation_down)) step("HDR.Saturation", g_settings.saturation, kSaturationSteps, 5);
     if (pressed(g_settings.shadow_key, shadow_down)) step("HDR.ShadowDepth", g_settings.shadow_depth, kShadowSteps, 5);
     if (pressed(g_settings.colour_key, colour_down)) menu::set("HDR.SceneColour", g_settings.scene_colour ? "0" : "1");

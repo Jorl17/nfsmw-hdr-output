@@ -14,6 +14,8 @@
   "peak.display": "Display",
   "scenecolour": "Highlight Colour From Scene",
   "scenecolour.description": "Real mode: bright highlights keep the colour the game lit them with, such as red tail lights and orange sunsets, instead of the near white of the clipped picture. F8 switches it.",
+  "mix": "Stretched Share",
+  "mix.description": "Real mode: every bright area gets at least this part of the stretched boost, and the game's own highlights come on top. It fills the dim ring that the game's glow leaves around dark edges. F7 steps through 0, 25, 50, 75 and 100 %.",
   "saturation": "Saturation",
   "saturation.description": "Pushes colours away from grey into the wider colour range of HDR, for stronger reds, greens and blues. 0 keeps the game's colours. F10 steps through 0, 10, 20, 30 and 50 %.",
   "shadows": "Shadow Depth",
