@@ -143,21 +143,24 @@ float3 srgb_to_linear(float3 c) {
 
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
-// Hue in degrees, 0 to 360 (0 red, 60 yellow, 120 green, 240 blue).
-float hue(float3 c) {
+// Hue in degrees, 0 to 360 (0 red, 30 orange, 60 yellow, 120 green, 240 blue), of the colour as the screen shows
+// it: on linear light, oranges and yellows bunch up near red.
+float hue(float3 linear_colour) {
+    float3 c = pow(max(linear_colour, 0.0), 1.0 / 2.2);
     float top = max(c.r, max(c.g, c.b)), bottom = min(c.r, min(c.g, c.b)), range = top - bottom;
     if (range <= 1e-6) return 0.0;
     float h = top == c.r ? (c.g - c.b) / range : top == c.g ? 2.0 + (c.b - c.r) / range : 4.0 + (c.r - c.g) / range;
     return frac(h / 6.0) * 360.0;
 }
 
-// How much saturation a colour gets, from the colour and the brightest channel of the SDR picture. Yellows (about 40
-// to 75 degrees) get none. Oranges (about 10 to 45 degrees) get none when dark, which are the browns, and the full
-// amount when bright. Reds, greens, blues and purples get the full amount. The changes between them are soft.
+// How much saturation a colour gets, from the colour and the brightest channel of the SDR picture. Golden and yellow
+// tones (from about 33 to 75 degrees) get none. Oranges (about 5 to 33 degrees) get none when dark, which are the
+// browns, and the full amount when bright. Reds, greens, blues and purples get the full amount. The changes between
+// them are soft.
 float saturation_weight(float3 c, float brightest) {
     float h = hue(c);
-    float yellow = smoothstep(35.0, 45.0, h) * (1.0 - smoothstep(70.0, 85.0, h));
-    float orange = smoothstep(5.0, 15.0, h) * (1.0 - smoothstep(40.0, 50.0, h));
+    float yellow = smoothstep(28.0, 38.0, h) * (1.0 - smoothstep(70.0, 85.0, h));
+    float orange = smoothstep(3.0, 10.0, h) * (1.0 - smoothstep(28.0, 38.0, h));
     float dark = 1.0 - smoothstep(0.35, 0.7, brightest);
     return 1.0 - max(yellow, orange * dark);
 }
