@@ -151,11 +151,15 @@ float hue(float3 c) {
     return frac(h / 6.0) * 360.0;
 }
 
-// How much saturation a colour gets: none from orange to yellow (about 15 to 75 degrees, which holds browns too), the
-// full amount for reds below about 5 degrees and from yellow-green on, with a soft change in between.
-float saturation_weight(float3 c) {
+// How much saturation a colour gets, from the colour and the brightest channel of the SDR picture. Yellows (about 40
+// to 75 degrees) get none. Oranges (about 10 to 45 degrees) get none when dark, which are the browns, and the full
+// amount when bright. Reds, greens, blues and purples get the full amount. The changes between them are soft.
+float saturation_weight(float3 c, float brightest) {
     float h = hue(c);
-    return 1.0 - smoothstep(5.0, 15.0, h) * (1.0 - smoothstep(75.0, 90.0, h));
+    float yellow = smoothstep(35.0, 45.0, h) * (1.0 - smoothstep(70.0, 85.0, h));
+    float orange = smoothstep(5.0, 15.0, h) * (1.0 - smoothstep(40.0, 50.0, h));
+    float dark = 1.0 - smoothstep(0.35, 0.7, brightest);
+    return 1.0 - max(yellow, orange * dark);
 }
 
 // Samples of the game's curve from scene to picture, as averages of log brightness: in the midtones (target 0) and
@@ -253,11 +257,11 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float y = luma(hdr);
     if (shadow_depth > 0.0 && y < pivot) hdr *= pow(max(y, 1e-6) / pivot, shadow_depth);
     // Saturation: colours pushed away from grey at the same brightness. In scRGB a channel may go below 0, which is a
-    // colour outside the SDR range that an HDR display can show. Yellows, oranges and browns are left out: the road,
-    // dirt and the yellow of the game's colour filter. Reds, greens, blues and purples get it, such as tail lights,
-    // car paint, signs and foliage.
+    // colour outside the SDR range that an HDR display can show. Yellows and browns are left out: the road, dirt and
+    // the yellow of the game's colour filter. Reds, bright oranges, greens, blues and purples get it, such as tail
+    // lights, car paint, signs and foliage.
     y = luma(hdr);
-    hdr = y + (hdr - y) * (1.0 + saturation * saturation_weight(hdr));
+    hdr = y + (hdr - y) * (1.0 + saturation * saturation_weight(hdr, max(c.r, max(c.g, c.b))));
     if (not_finite(hdr)) hdr = c; // never show a broken value: the SDR picture instead
     return float4(hdr * paper, 1.0);
 }
