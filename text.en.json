@@ -11,7 +11,7 @@
   "paperwhite.description": "Brightness of white text and of everything up to white. Windows uses the SDR content brightness of the display, so the game matches the desktop.",
   "paperwhite.windows": "Windows",
   "peak": "Peak Brightness",
-  "peak.description": "Brightness the brightest highlights reach. Display uses the peak the display reports to Windows.",
+  "peak.description": "Brightness the brightest highlights reach. Set it to the peak of your screen. Display uses the peak the display reports to Windows, which is wrong for some screens.",
   "peak.display": "Display",
   "scenecolour": "Highlight Colour From Scene",
   "scenecolour.description": "Real mode: bright highlights keep the colour the game lit them with, such as red tail lights and orange sunsets, instead of the near white of the clipped picture. F8 switches it.",

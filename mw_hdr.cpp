@@ -65,7 +65,7 @@ struct Settings {
     int toggle_key = VK_F9;
     bool upgrade_scene = true;
     float paper_white_nits = 0.0f; // 0: Windows' SDR content brightness for the display
-    float peak_nits = 0.0f;        // 0: the peak brightness the display reports to Windows
+    float peak_nits = 1000.0f;     // 0: the peak brightness the display reports to Windows, which is wrong for some
     float highlight_power = 4.0f;
     bool scene_colour = true;      // highlights take their colour from the 16-bit scene, not from the clipped picture
     float saturation = 0.3f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR

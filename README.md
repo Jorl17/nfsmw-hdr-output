@@ -35,7 +35,9 @@ The settings are in the game under Options > Plugins > HDR Output, and in the `.
 | F11 | deeper shadows | off |
 | F5 | sidewalks and walls in the sun get less of the boost | on, 50 % |
 
-The brightness of white and of the brightest highlights come from Windows, unless you set `PaperWhiteNits` and `PeakNits`. When highlights look too dim, run the Windows HDR Calibration app or set `PeakNits` to the peak of your screen. "Real HDR Rendering" applies after a restart of the game.
+**Set the peak brightness to that of your screen.** "Peak Brightness" is how bright the brightest highlights get. The default is 1000 nits. If your screen can show less, bright highlights lose detail until you set its own value. "Display" uses the value that the screen reports to Windows, but some screens report a wrong one. The brightness of white follows the setting for SDR content in Windows.
+
+"Real HDR Rendering" applies after a restart of the game.
 
 ## How it works
 

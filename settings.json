@@ -30,7 +30,7 @@
       "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
     },
     {
-      "id": "HDR.PeakNits", "page": "hdr", "type": "int", "default": 0,
+      "id": "HDR.PeakNits", "page": "hdr", "type": "int", "default": 1000,
       "min": 0, "max": 4000, "step": 50, "unit": "nits",
       "special": [ { "value": 0, "label": "@peak.display" } ],
       "label": "@peak", "description": "@peak.description",
