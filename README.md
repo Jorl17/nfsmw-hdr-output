@@ -14,7 +14,7 @@ It is not a filter over the finished picture: the game draws its whole frame in 
 ## Install
 
 1. Build the add-on, see "Build and tests". There are no ready builds here yet.
-2. Close the game. Copy `AppRecipes.HdrOutput.NFSMW.asi` and `AppRecipes.HdrOutput.NFSMW.ini` into the `scripts` folder of the game, next to the files of Fusion Fix.
+2. Close the game. Copy `AppRecipes.HdrOutput.NFSMW.asi` and `AppRecipes.HdrOutput.NFSMW.ini` into the `scripts` folder of the game, next to the files of [Fusion Fix](https://fusionfix.io/games/nfsmw).
 3. Turn on HDR for the display in Windows and start the game.
 4. Press F9 to switch between real HDR, stretched HDR and off, and compare.
 
@@ -59,7 +59,7 @@ Three things need extra care:
 | `0x00982BDC` | the Direct3D 9 device of the game |
 | `0x008F9AE8` | the format of the scene. We only read it, to recognise version 1.3 |
 
-For changes to the settings pages: an options screen of the game has ten rows, so each page must stay below ten settings. No row may depend on another row of its page with `enabledIf`, because Fusion Fix builds the page again each time.
+For changes to the settings pages: an options screen of the game has ten rows, so each page must stay below ten settings. No row may depend on another row of its page with `enabledIf`, because [Fusion Fix](https://fusionfix.io/games/nfsmw) builds the page again each time.
 
 ## Build and tests
 
