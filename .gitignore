@@ -1,4 +1,5 @@
 *.asi
 *.exe
-*.log
 *.res
+*.log
+*.bmp

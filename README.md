@@ -1,56 +1,76 @@
-# AppRecipes.HdrOutput.NFSMW.asi
+# HDR Output for Need for Speed Most Wanted (2005)
 
-HDR output for Need for Speed Most Wanted (2005), speed.exe 1.3. It is a copy of our GTA San Andreas add-on
-(`hdr-output`, `hdr.cpp` at commit ae4ca25), changed for Most Wanted.
+Real HDR for the PC version of Need for Speed Most Wanted. Headlights, tail lights, reflections, the sun and its glow become brighter than white on an HDR screen, with the light that the game itself calculates. Text, menus and everything up to white keep their normal brightness.
 
-Direct3D 9 cannot show HDR on Windows, so we copy the finished frame into a texture shared with Direct3D 11 and show
-it in a 16-bit float scRGB swap chain on the game window.
+It is not a filter over the finished picture: the game draws its whole frame in 16-bit colour, so the light above white is still there when it reaches your screen.
 
-The highlights come from the game itself. Most Wanted draws the world into a full-size "scene" texture, adds the bloom
-to it and draws it onto the back buffer. The world and car shaders write values above 1.0, but the scene texture is
-8-bit. Before the game creates its post-process targets (0x006C2E60, called from its device setup at 0x006BD7C0), we
-check that the device can render, blend and multisample in A16B16G16R16F and set the scene format global (0x008F9AE8)
-to that format. At Present we copy the scene (surface pointer at 0x00982960), fit the game's curve from scene to
-finished picture as picture = c * scene^p through the midtones and the bright areas below white, and continue it past
-white up to the peak. Below white the picture stays as the game, the colour filter and Fusion Fix made it.
+## What you need
 
-The spray that cars throw up on wet roads would reach almost twice the brightness of white in 16-bit, so `rain_spray.h`
-draws it with a limited copy of the game's particle shader. SprayBrightness sets how bright it is. The mist of the spray
-has the same image as tyre smoke, so in the rain tyre smoke is limited too. `test_rain_spray.cpp` tests this with the
-shaders and images from the installed game.
-
-Most Wanted's colour filter shows sunlit surfaces such as sidewalks as nearly white, so they get much of the highlight
-boost. With SunlitLimit = 1 (F5) they get only SunlitBoost of it. The shader function `sunlit_surface` has the rules for
-which pixels count.
-
-With SceneColour = 1 (F8) the highlights take their colour from the world. Text and menus are drawn over the world, so we
-copy the picture right before them (`text_start` in mw_hdr.cpp), and the pixels that changed since keep their own colour.
-When a frame has no such copy, `over_world` in the shader estimates which pixels are text. White text over a spot that is
-already pure white cannot be told apart, so it gets the colour of the world.
-
-`test_text_start.cpp` tests the copy, and `test_label_text.cpp` tests that the on-screen labels are not cut off.
-
-The settings are on two pages. In Most Wanted's options screen there are ten rows, and Fusion Fix scrolls a longer list, so
-keep each page below ten settings. Do not make a row depend on another row of its page with enabledIf either, because Fusion
-Fix builds the page again each time that row changes.
-
-Paper white and peak come from Windows unless the ini sets them: the SDR content brightness of the display, and the
-peak brightness the display reports.
-
-## Requirements
-
-- Fusion Fix's Display Mode set to Borderless Fullscreen (or a window). In exclusive fullscreen the add-on waits and
-  says so in the log.
-- HDR turned on in Windows for the display.
+- Need for Speed Most Wanted, `speed.exe` version **1.3**. In another version the add-on does not touch the game's memory, and real HDR does not work.
+- [Fusion Fix](https://fusionfix.io/games/nfsmw) for Most Wanted, which also loads the add-on. Set its Display Mode to Borderless Fullscreen. In exclusive fullscreen the add-on waits and says so in its log.
+- Windows 10 or 11 with HDR turned on for the display.
+- NVIDIA RTX HDR and Windows Auto HDR turned off for the game, because this add-on shows HDR itself.
 
 ## Install
 
-Copy `AppRecipes.HdrOutput.NFSMW.asi` and `AppRecipes.HdrOutput.NFSMW.ini` into the game's `scripts` folder, next to
-Fusion Fix. The log is `scripts\AppRecipes.HdrOutput.NFSMW.log`. F9 cycles real HDR, stretched HDR and off.
+1. Build the add-on, see "Build and tests". There are no ready builds here yet.
+2. Close the game. Copy `AppRecipes.HdrOutput.NFSMW.asi` and `AppRecipes.HdrOutput.NFSMW.ini` into the `scripts` folder of the game, next to the files of Fusion Fix.
+3. Turn on HDR for the display in Windows and start the game.
+4. Press F9 to switch between real HDR, stretched HDR and off, and compare.
 
-## Build
+To remove it, delete the two files. When something does not work, `scripts\AppRecipes.HdrOutput.NFSMW.log` says why, and the game shows its picture as before.
 
-With llvm-mingw:
+I install my own setup with [App Recipes](https://github.com/Jorl17/app-recipes), my personal tool that puts a whole modded game together from a recipe. You do not need it for this add-on.
 
-    llvm-windres mw_hdr.rc -O coff -o mw_hdr.res
-    i686-w64-mingw32-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -shared -s -static mw_hdr.cpp mw_hdr.res -o AppRecipes.HdrOutput.NFSMW.asi -ld3d9 -ld3d11 -ldxgi
+## Settings
+
+The settings are in the game under Options > Plugins > HDR Output, and in the `.ini` file with an explanation of each one. The defaults are the settings that I play with.
+
+| Key | Setting | Default |
+|---|---|---|
+| F9 | real HDR, stretched HDR or off | real |
+| F8 | highlights take their colour from the game's light, so tail lights stay red | on |
+| F7 | how much of the stretched boost is mixed into real HDR | 50 % |
+| F10 | saturation. Yellows and browns stay as they are | 30 % |
+| F11 | deeper shadows | off |
+| F5 | sidewalks and walls in the sun get less of the boost | on, 50 % |
+
+The brightness of white and of the brightest highlights come from Windows, unless you set `PaperWhiteNits` and `PeakNits`. When highlights look too dim, run the Windows HDR Calibration app or set `PeakNits` to the peak of your screen. "Real HDR Rendering" applies after a restart of the game.
+
+## How it works
+
+Direct3D 9 cannot show HDR on Windows. We copy each finished frame into a texture that is shared with Direct3D 11, and show it there in a 16-bit float swap chain on the window of the game.
+
+Most Wanted calculates light brighter than white, but it draws into images with 8 bits per colour, so everything above white is lost. Right after the game has set up the graphics card, we put a 16-bit float image (A16B16G16R16F) of the same size in the place of the one that it draws into. The world, the effects and the text are then all drawn in 16-bit. When the graphics card cannot do this with the anti-aliasing that is set in the game, the picture stays in 8-bit, and the log says why.
+
+Three things need extra care:
+
+- **Rain.** The spray behind cars on wet roads would be almost twice as bright as white. `rain_spray.h` draws it with a limited copy of the game's shader. The mist has the same image as tyre smoke, so in the rain tyre smoke is limited too.
+- **Surfaces in the sun.** The colour filter of the game shows sidewalks as nearly white, so they would get much of the boost. `sunlit_surface` in the shader finds them.
+- **Text and menus.** They are drawn over the world. We copy the picture right before that, and pixels that changed afterwards keep their own colour.
+
+| Address in `speed.exe` 1.3 | What it is |
+|---|---|
+| `0x006BD7C0` | the setup of the graphics card, which reads the image to draw into. We take over its call of the next function |
+| `0x006C2E60` | creates the images for the effects |
+| `0x00982A28` | the image that the game draws into. We replace it |
+| `0x00982BDC` | the Direct3D 9 device of the game |
+| `0x008F9AE8` | the format of the scene. We only read it, to recognise version 1.3 |
+
+For changes to the settings pages: an options screen of the game has ten rows, so each page must stay below ten settings. No row may depend on another row of its page with `enabledIf`, because Fusion Fix builds the page again each time.
+
+## Build and tests
+
+`sh build.sh`, with the `bin` folder of [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (i686) in `PATH`. It builds the add-on and three tests. None of them starts the game.
+
+- `test_label_text.exe` checks that no on-screen label is cut off.
+- `test_text_start.exe` checks how the start of text and menus is found.
+- `test_rain_spray.exe <folder of the game>` checks the rain with the shaders and images of your installed game.
+
+`asi_settings.h` comes from [FusionFixUtils](https://github.com/ThirteenAG/FusionFixUtils) by ThirteenAG.
+
+The add-on started as a copy of [HDR Output for GTA San Andreas](https://github.com/Jorl17/gtasa-hdr-output).
+
+## Licence
+
+GNU General Public License, version 3, see [LICENSE](LICENSE). Need for Speed Most Wanted belongs to Electronic Arts. This project has no connection to them.

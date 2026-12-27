@@ -1,6 +1,6 @@
 /* AppRecipes.HdrOutput.NFSMW.asi: HDR output for Need for Speed Most Wanted (2005), speed.exe 1.3.
  *
- * This file is a copy of our GTA San Andreas add-on (hdr-output\hdr.cpp at commit ae4ca25), changed for
+ * This file is a copy of our GTA San Andreas add-on (hdr.cpp in https://github.com/Jorl17/gtasa-hdr-output), changed for
  * Most Wanted. The output stage is the same: Direct3D 9 cannot show an HDR picture on Windows, so in place of the
  * game's Present we copy the finished frame into a texture shared with Direct3D 11, and Direct3D 11 draws it into an
  * HDR swap chain on the game window: 16-bit float, scRGB (linear, Rec. 709 primaries, 1.0 = 80 nits).
@@ -68,12 +68,12 @@ struct Settings {
     float peak_nits = 0.0f;        // 0: the peak brightness the display reports to Windows
     float highlight_power = 4.0f;
     bool scene_colour = true;      // highlights take their colour from the 16-bit scene, not from the clipped picture
-    float saturation = 0.0f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
+    float saturation = 0.3f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
     float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
     float stretch_mix = 0.5f;      // 0 to 1: in real mode, each pixel gets at least this part of the stretched boost
-    float spray_brightness = 0.5f; // 0.1 to 1: brightness of the spray behind cars on wet roads, 1 is white
-    bool sunlit_limit = false;     // sunlit surfaces, such as sidewalks, get only sunlit_boost of the highlight boost
-    float sunlit_boost = 0.3f;     // 0 to 1
+    float spray_brightness = 0.7f; // 0.1 to 1: brightness of the spray behind cars on wet roads, 1 is white
+    bool sunlit_limit = true;      // sunlit surfaces, such as sidewalks, get only sunlit_boost of the highlight boost
+    float sunlit_boost = 0.5f;     // 0 to 1
     int sunlit_key = VK_F5;
     int capture_frame = 0;         // test: start a capture by itself at this frame (0: only with the capture key)
     int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
@@ -115,7 +115,7 @@ void read_settings() {
     g_settings.colour_key = (int)GetPrivateProfileIntA("HDR", "SceneColourKey", VK_F8, ini);
     g_settings.stretch_mix = std::clamp(ini_float(ini, "StretchMix", g_settings.stretch_mix), 0.0f, 1.0f);
     g_settings.spray_brightness = std::clamp(ini_float(ini, "SprayBrightness", g_settings.spray_brightness), 0.1f, 1.0f);
-    g_settings.sunlit_limit = GetPrivateProfileIntA("HDR", "SunlitLimit", 0, ini) != 0;
+    g_settings.sunlit_limit = GetPrivateProfileIntA("HDR", "SunlitLimit", 1, ini) != 0;
     g_settings.sunlit_boost = std::clamp(ini_float(ini, "SunlitBoost", g_settings.sunlit_boost), 0.0f, 1.0f);
     g_settings.sunlit_key = (int)GetPrivateProfileIntA("HDR", "SunlitKey", VK_F5, ini);
     g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
