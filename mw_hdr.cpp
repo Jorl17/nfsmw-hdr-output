@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <utility>
 #include "asi_settings.h"
+#include "label_text.h"
+#include "rain_spray.h"
 
 namespace {
 
@@ -69,6 +71,10 @@ struct Settings {
     float saturation = 0.0f;       // 0 to 1: colours pushed away from grey, into the wider range of HDR
     float shadow_depth = 0.0f;     // 0 to 1: how much the darks below the midtones are deepened
     float stretch_mix = 0.5f;      // 0 to 1: in real mode, each pixel gets at least this part of the stretched boost
+    float spray_brightness = 0.5f; // 0.1 to 1: brightness of the spray behind cars on wet roads, 1 is white
+    bool sunlit_limit = false;     // sunlit surfaces, such as sidewalks, get only sunlit_boost of the highlight boost
+    float sunlit_boost = 0.3f;     // 0 to 1
+    int sunlit_key = VK_F5;
     int capture_frame = 0;         // test: start a capture by itself at this frame (0: only with the capture key)
     int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
 };
@@ -108,6 +114,10 @@ void read_settings() {
     g_settings.shadow_key = (int)GetPrivateProfileIntA("HDR", "ShadowKey", VK_F11, ini);
     g_settings.colour_key = (int)GetPrivateProfileIntA("HDR", "SceneColourKey", VK_F8, ini);
     g_settings.stretch_mix = std::clamp(ini_float(ini, "StretchMix", g_settings.stretch_mix), 0.0f, 1.0f);
+    g_settings.spray_brightness = std::clamp(ini_float(ini, "SprayBrightness", g_settings.spray_brightness), 0.1f, 1.0f);
+    g_settings.sunlit_limit = GetPrivateProfileIntA("HDR", "SunlitLimit", 0, ini) != 0;
+    g_settings.sunlit_boost = std::clamp(ini_float(ini, "SunlitBoost", g_settings.sunlit_boost), 0.0f, 1.0f);
+    g_settings.sunlit_key = (int)GetPrivateProfileIntA("HDR", "SunlitKey", VK_F5, ini);
     g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
     g_settings.capture_frame = (int)GetPrivateProfileIntA("Test", "CaptureFrame", 0, ini);
 }
@@ -118,10 +128,12 @@ Texture2D<float4> scene : register(t1);
 Texture2D<float4> ratio_mid : register(t2);
 Texture2D<float4> ratio_high : register(t3);
 Texture2D<float4> fit_state : register(t4);
+Texture2D<float4> before_text : register(t5); // the picture before the game drew its text and menus over it
 SamplerState point_sampler : register(s0);
 cbuffer Tone : register(b0) {
-    float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float pad;
+    float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float sunlit;
     float scene_colour; float saturation; float shadow_depth; float stretch_mix;
+    float has_before_text; float3 unused;
 };
 
 // Not a number or infinite, read from the bits: the compiler may assume floats are finite and drop isnan() and isinf().
@@ -204,6 +216,31 @@ float4 ps_fit(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     return last.z > 0.5 && !not_finite(last) ? lerp(last, now, blend) : now;
 }
 
+// How much a pixel counts as a sunlit surface, 0 to 1, such as a sidewalk or a wall in the sun. The world draws it below
+// 1, the brightest value of the original game, and the colour filter shows it as nearly white. `expected` is the picture
+// that the fitted curve gives for the world value. Three kinds of bright pixels do not count: lights and reflections,
+// which the world draws around 1 and above, the glow around them, which is much brighter in the picture than in the
+// world, and the sky, which is not warmer than grey.
+float sunlit_surface(float3 world, float world_luma, float expected, float picture) {
+    float below_lights = 1.0 - smoothstep(0.85, 1.1, world_luma);
+    float not_glow = smoothstep(0.3, 0.6, expected / max(picture, 1e-4));
+    float warm = 1.0 - smoothstep(0.8, 1.0, world.b / max(world.r, 1e-4));
+    return below_lights * not_glow * warm;
+}
+
+// How much a pixel belongs to the text and menus that the game draws over the world, 0 to 1. The world behind them says
+// nothing about their colour. With the picture from before they were drawn, they are the pixels that changed since.
+// Without it, they are the pixels with a channel far brighter than the fitted curve gives for the world behind.
+float over_world(float3 frame_colour, float3 picture, float3 world, float2 fit, float2 uv) {
+    if (has_before_text > 0.5) {
+        float3 change = abs(frame_colour - before_text.Sample(point_sampler, uv).rgb);
+        return smoothstep(1.0 / 255.0, 6.0 / 255.0, max(change.r, max(change.g, change.b)));
+    }
+    float3 expected = saturate(exp(fit.x) * pow(max(world, 1e-5), fit.y));
+    float3 excess = picture - expected;
+    return smoothstep(0.3, 0.6, max(excess.r, max(excess.g, excess.b)));
+}
+
 // The on-screen label: white text at paper white on a darkened box. The label texture is bound as `frame`.
 float4 ps_label(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float text = frame.Sample(point_sampler, uv).g;
@@ -211,7 +248,8 @@ float4 ps_label(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float3 c = srgb_to_linear(saturate(frame.Sample(point_sampler, uv).rgb));
+    float3 frame_colour = saturate(frame.Sample(point_sampler, uv).rgb);
+    float3 c = srgb_to_linear(frame_colour);
     float ys = luma(c);
     float top = peak / paper;
     float gain;
@@ -242,12 +280,17 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         // gives no boost while the area beyond gets it, which shows as a dim ring. Part of the stretched boost, which
         // follows the picture, fills it; the real highlights come on top.
         gain = max(gain, lerp(1.0, stretched, stretch_mix));
+        if (sunlit < 1.0) {
+            float expected = exp(fit.x) * pow(max(yh, 1e-5), fit.y);
+            gain = 1.0 + (gain - 1.0) * lerp(1.0, sunlit, sunlit_surface(sc, yh, expected, ys));
+        }
         // The picture clips each colour channel at white and carries the colour filter's tint. The highlights take
-        // the colour of the world's own light instead, through the same gamma, at the brightness of the picture.
+        // the colour of the world's own light instead, through the same gamma, at the brightness of the picture. Text and menus keep
+        // their own colour.
         if (scene_colour > 0.5) {
             float3 light = pow(max(sc, 1e-5), world_gamma);
             float3 scene_hue = light / max(luma(light), 1e-5), picture_hue = c / max(ys, 1e-5);
-            base = lerp(picture_hue, scene_hue, w) * ys;
+            base = lerp(picture_hue, scene_hue, w * (1.0 - over_world(frame_colour, c, sc, fit.xy, uv))) * ys;
         }
     } else {
         // Stretched: expand the SDR picture. Also for a scene pixel without usable light.
@@ -548,7 +591,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     sampler.MaxLOD = D3D11_FLOAT32_MAX; // the ratios are read from the last mip level
     g_out.dev11->CreateSamplerState(&sampler, &g_out.sampler);
     D3D11_BUFFER_DESC buffer = {};
-    buffer.ByteWidth = 48;
+    buffer.ByteWidth = 64;
     buffer.Usage = D3D11_USAGE_DYNAMIC;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -732,9 +775,10 @@ void install() {
 }
 } // namespace mw
 
-/* The world in 16-bit float, copied from the game's frame target into a texture shared with Direct3D 11: before the
- * bloom, while the target holds the world (after it, the game's post passes draw over it), or at Present. */
-struct Scene {
+/* A copy of the game's 16-bit frame target at one moment of the frame, in a texture shared with Direct3D 11. */
+struct FrameCopy {
+    const char *name; // for the log
+    D3DFORMAT format;
     IDirect3DTexture9 *shared9 = nullptr;
     IDirect3DSurface9 *shared9_surface = nullptr;
     HANDLE handle = nullptr, opened_handle = nullptr;
@@ -742,37 +786,58 @@ struct Scene {
     bool failed = false;
     ID3D11Texture2D *tex11 = nullptr;
     ID3D11ShaderResourceView *view = nullptr;
-};
-Scene g_scene;
 
-void release_scene9() {
-    release(g_scene.shared9_surface);
-    release(g_scene.shared9);
-    g_scene.handle = nullptr;
-    g_scene.width = g_scene.height = 0;
-}
-
-/* Copy the game's 16-bit frame target into the shared texture (resolving its multisampling). True when copied. */
-bool copy_scene9(IDirect3DDevice9 *dev) {
-    IDirect3DSurface9 *src = mw::g_frame16;
-    if (g_scene.failed || !dev || !mw::g_frame_on || !src) return false;
-    D3DSURFACE_DESC d;
-    src->GetDesc(&d);
-    if (!g_scene.shared9 || g_scene.width != d.Width || g_scene.height != d.Height) {
-        release_scene9();
-        HRESULT hr = create_shared_texture(dev, d.Width, d.Height, D3DFMT_A16B16G16R16F, &g_scene.shared9, &g_scene.handle);
-        if (FAILED(hr)) {
-            log_line("Real HDR off: creating the shared scene texture failed (0x%08lX); using the stretched picture.", (unsigned long)hr);
-            g_scene.failed = true;
-            return false;
-        }
-        g_scene.shared9->GetSurfaceLevel(0, &g_scene.shared9_surface);
-        g_scene.width = d.Width;
-        g_scene.height = d.Height;
-        log_line("Real HDR: copying the world from the 16-bit frame, %ux%u.", d.Width, d.Height);
+    void release9() {
+        release(shared9_surface);
+        release(shared9);
+        handle = nullptr;
+        width = height = 0;
     }
-    return SUCCEEDED(dev->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE));
-}
+
+    /* Copy the frame target, resolving its multisampling. True when copied. */
+    bool take(IDirect3DDevice9 *dev) {
+        IDirect3DSurface9 *src = mw::g_frame16;
+        if (failed || !dev || !mw::g_frame_on || !src) return false;
+        D3DSURFACE_DESC d;
+        src->GetDesc(&d);
+        if (!shared9 || width != d.Width || height != d.Height) {
+            release9();
+            HRESULT hr = create_shared_texture(dev, d.Width, d.Height, format, &shared9, &handle);
+            if (FAILED(hr)) {
+                log_line("Real HDR: creating the shared texture for %s failed (0x%08lX); going on without it.", name, (unsigned long)hr);
+                failed = true;
+                return false;
+            }
+            shared9->GetSurfaceLevel(0, &shared9_surface);
+            width = d.Width;
+            height = d.Height;
+            log_line("Real HDR: copying %s from the 16-bit frame, %ux%u.", name, d.Width, d.Height);
+        }
+        return SUCCEEDED(dev->StretchRect(src, nullptr, shared9_surface, nullptr, D3DTEXF_NONE));
+    }
+
+    /* The copy in Direct3D 11, or null. */
+    ID3D11ShaderResourceView *open() {
+        if (handle != opened_handle) {
+            release(view);
+            release(tex11);
+            opened_handle = nullptr;
+            if (SUCCEEDED(g_out.dev11->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void **)&tex11)) &&
+                SUCCEEDED(g_out.dev11->CreateShaderResourceView(tex11, nullptr, &view)))
+                opened_handle = handle;
+            else
+                log_line("Real HDR: opening the shared texture for %s in Direct3D 11 failed.", name);
+        }
+        return view;
+    }
+};
+
+/* The world: before the bloom, while the target holds the world (after it, the game's post passes draw over it), or at
+ * Present. */
+FrameCopy g_scene = {"the world", D3DFMT_A16B16G16R16F};
+/* The finished picture without the text and menus. It has the format of the finished frame's copy, so a pixel that did
+ * not change since is the same in both. */
+FrameCopy g_before_text = {"the picture before text and menus", D3DFMT_A8R8G8B8};
 
 /* True when this frame's world was copied before the bloom. */
 bool g_scene_copied_before_bloom = false;
@@ -784,7 +849,7 @@ const uintptr_t kCall = 0x006DF8AB, kFunction = 0x006DC040;
 
 void __cdecl copy_before_bloom() {
     if (!g_settings.enabled || !mw::g_frame_on || g_settings.mode != MODE_SCENE) return;
-    g_scene_copied_before_bloom = copy_scene9(*(IDirect3DDevice9 *volatile *)mw::kDevice);
+    g_scene_copied_before_bloom = g_scene.take(*(IDirect3DDevice9 *volatile *)mw::kDevice);
 }
 
 /* The call goes to a stub that saves every register and the flags, copies the world, puts them back and jumps to the
@@ -819,20 +884,45 @@ void install() {
  * bloom, when the bloom is off or the hook is not in place). The caller waits for the copy with the query that also
  * waits for the frame. */
 ID3D11ShaderResourceView *copy_scene(IDirect3DDevice9 *dev) {
-    bool copied = std::exchange(g_scene_copied_before_bloom, false) || copy_scene9(dev);
-    if (!copied) return nullptr;
-    if (g_scene.handle != g_scene.opened_handle) {
-        release(g_scene.view);
-        release(g_scene.tex11);
-        g_scene.opened_handle = nullptr;
-        if (SUCCEEDED(g_out.dev11->OpenSharedResource(g_scene.handle, __uuidof(ID3D11Texture2D), (void **)&g_scene.tex11)) &&
-            SUCCEEDED(g_out.dev11->CreateShaderResourceView(g_scene.tex11, nullptr, &g_scene.view)))
-            g_scene.opened_handle = g_scene.handle;
-        else
-            log_line("Real HDR: opening the scene texture in Direct3D 11 failed.");
-    }
-    return g_scene.view;
+    bool copied = std::exchange(g_scene_copied_before_bloom, false) || g_scene.take(dev);
+    return copied ? g_scene.open() : nullptr;
 }
+
+/* The game ends the picture of the world with its visual treatment: one rectangle over the whole frame target, drawn
+ * without blending or depth from a texture of the same size. Its text and menus come after it. */
+namespace text_start {
+bool g_copied = false;                        // in this frame
+unsigned g_frames_copied, g_frames_estimated; // since the last report
+
+void after_draw_up(IDirect3DDevice9 *dev, UINT count) {
+    if (count != 2 || !mw::g_frame_on || !g_settings.enabled || !g_settings.scene_colour || g_settings.mode != MODE_SCENE) return;
+    DWORD blend = TRUE, depth = TRUE;
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+    dev->GetRenderState(D3DRS_ZENABLE, &depth);
+    if (blend || depth) return;
+    IDirect3DSurface9 *target = nullptr;
+    dev->GetRenderTarget(0, &target);
+    const bool into_frame = target && target == mw::g_frame16;
+    release(target);
+    if (!into_frame) return;
+    IDirect3DBaseTexture9 *base = nullptr;
+    IDirect3DTexture9 *texture = nullptr;
+    D3DSURFACE_DESC from = {}, to = {};
+    if (SUCCEEDED(dev->GetTexture(0, &base)) && base && SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&texture)))
+        texture->GetLevelDesc(0, &from);
+    release(texture);
+    release(base);
+    mw::g_frame16->GetDesc(&to);
+    if (from.Width == to.Width && from.Height == to.Height) g_copied = g_before_text.take(dev);
+}
+
+/* At Present: the copy of this frame in Direct3D 11, or null. */
+ID3D11ShaderResourceView *take_view() {
+    ID3D11ShaderResourceView *view = std::exchange(g_copied, false) ? g_before_text.open() : nullptr;
+    if (g_settings.scene_colour) view ? g_frames_copied++ : g_frames_estimated++;
+    return view;
+}
+} // namespace text_start
 
 float half_to_float(unsigned short h) {
     unsigned sign = (h >> 15) & 1, exp = (h >> 10) & 31, mant = h & 1023;
@@ -901,11 +991,20 @@ void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
     }
     log_line("Frame %d: picture centre %.3f %.3f %.3f; HDR output centre %.3f %.3f %.3f (1.0 = 80 nits).", frame, picture[0], picture[1],
              picture[2], out[0], out[1], out[2]);
+    if (text_start::g_frames_copied || text_start::g_frames_estimated)
+        log_line("Frame %d: highlight colour from the scene since the last report: text and menus found by comparing in %u frames, by estimate in %u.",
+                 frame, std::exchange(text_start::g_frames_copied, 0), std::exchange(text_start::g_frames_estimated, 0));
+    rain_spray::Counts spray = rain_spray::take_counts();
+    if (spray.splash || spray.mist || spray.unreadable || spray.failed)
+        log_line("Frame %d: rain spray since the last report: %u splash draws and %u mist draws limited to %.2f, %u mist draws left alone, "
+                 "%u unreadable images, %u without our shader.",
+                 frame, spray.splash, spray.mist, g_settings.spray_brightness, spray.mist_left_alone, spray.unreadable, spray.failed);
 }
 
-/* Draws the label text with GDI into a texture sized for a picture `height` pixels high. */
-bool draw_label_text(UINT height) {
-    UINT h = std::max(32u, height / 18), w = h * 9;
+/* Draws the label text with GDI into a texture sized for the text and for a picture of this size. */
+bool draw_label_text(UINT picture_width, UINT picture_height) {
+    const label_text::Size size = label_text::measure(g_out.label_text, (int)picture_width, (int)picture_height);
+    const UINT w = (UINT)size.width, h = (UINT)size.height;
     if (!g_out.label || g_out.label_width != w || g_out.label_height != h) {
         release(g_out.label_view);
         release(g_out.label);
@@ -931,30 +1030,20 @@ bool draw_label_text(UINT height) {
         release(surface);
         return false;
     }
-    RECT box = {0, 0, (LONG)w, (LONG)h};
-    FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
-    HFONT font = CreateFontA(-(int)(h * 0.55f), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, "Segoe UI");
-    HGDIOBJ old = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(255, 255, 255));
-    RECT text = {(LONG)(h * 0.35f), 0, (LONG)w, (LONG)h};
-    DrawTextA(dc, g_out.label_text, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    SelectObject(dc, old);
-    DeleteObject(font);
+    label_text::draw(dc, g_out.label_text, size);
     surface->ReleaseDC(nullptr);
     surface->Release();
     return true;
 }
 
 /* Draws the label over the picture in the top left corner while it is shown. */
-void draw_label(ID3D11RenderTargetView *rtv, UINT height) {
+void draw_label(ID3D11RenderTargetView *rtv, UINT width, UINT height) {
     if (!g_out.label_text[0] || (LONG)(GetTickCount() - g_out.label_until) >= 0) return;
     if (!g_out.label_drawn) {
         g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         ID3D11ShaderResourceView *none[5] = {};
         g_out.ctx->PSSetShaderResources(0, 5, none);
-        if (!draw_label_text(height)) return;
+        if (!draw_label_text(width, height)) return;
         g_out.label_drawn = true;
     }
     float margin = (float)g_out.label_height * 0.5f;
@@ -972,7 +1061,7 @@ void draw_label(ID3D11RenderTargetView *rtv, UINT height) {
 
 /* Draws the HDR output into the swap chain's buffer, with the highlights from the scene (mode 1) or by expanding the
  * SDR picture (mode 0). */
-bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
+bool draw_output(Source &s, ID3D11ShaderResourceView *scene, ID3D11ShaderResourceView *before_text, int mode) {
     ID3D11ShaderResourceView *frame = s.shared_view;
     ID3D11Texture2D *target = nullptr;
     HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
@@ -1000,11 +1089,13 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
         double seconds = g_out.last_fit_time.QuadPart ? (double)(now.QuadPart - g_out.last_fit_time.QuadPart) / frequency.QuadPart : 1.0;
         g_out.last_fit_time = now;
         tone[6] = (float)(1.0 - std::exp(-std::min(seconds, 1.0) / 0.5));
-        tone[7] = 0.0f;
+        tone[7] = g_settings.sunlit_limit ? g_settings.sunlit_boost : 1.0f;
         tone[8] = g_settings.scene_colour ? 1.0f : 0.0f;
         tone[9] = g_settings.saturation;
         tone[10] = g_settings.shadow_depth;
         tone[11] = g_settings.stretch_mix;
+        tone[12] = before_text ? 1.0f : 0.0f;
+        tone[13] = tone[14] = tone[15] = 0.0f;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1044,13 +1135,13 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
     g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_out.ctx->RSSetViewports(1, &vp);
     g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    ID3D11ShaderResourceView *inputs[5] = {frame, scene, scene ? g_out.ratio_view : nullptr,
-                                            scene ? g_out.ratio_high_view : nullptr, g_out.fit_view[g_out.fit_current]};
-    g_out.ctx->PSSetShaderResources(0, 5, inputs);
+    ID3D11ShaderResourceView *inputs[6] = {frame, scene, scene ? g_out.ratio_view : nullptr,
+                                            scene ? g_out.ratio_high_view : nullptr, g_out.fit_view[g_out.fit_current], before_text};
+    g_out.ctx->PSSetShaderResources(0, 6, inputs);
     g_out.ctx->Draw(3, 0);
-    ID3D11ShaderResourceView *none[5] = {};
-    g_out.ctx->PSSetShaderResources(0, 5, none);
-    draw_label(rtv, td.Height);
+    ID3D11ShaderResourceView *none[6] = {};
+    g_out.ctx->PSSetShaderResources(0, 6, none);
+    draw_label(rtv, td.Width, td.Height);
     rtv->Release();
     return true;
 }
@@ -1094,6 +1185,9 @@ const Setting kTable[] = {
     {"Saturation", Kind::Float, 0, 1, 2, &g_settings.saturation},
     {"ShadowDepth", Kind::Float, 0, 1, 2, &g_settings.shadow_depth},
     {"StretchMix", Kind::Float, 0, 1, 2, &g_settings.stretch_mix},
+    {"SprayBrightness", Kind::Float, 0.1f, 1, 2, &g_settings.spray_brightness},
+    {"SunlitLimit", Kind::Bool, 0, 1, 0, &g_settings.sunlit_limit},
+    {"SunlitBoost", Kind::Float, 0, 1, 2, &g_settings.sunlit_boost},
     {"UpgradeScene", Kind::Bool, 0, 1, 0, &g_settings.upgrade_scene},
     {"HighlightPower", Kind::Float, 1, 8, 1, &g_settings.highlight_power},
 };
@@ -1153,14 +1247,24 @@ int32_t ASI_SETTINGS_CALL set(const char *id, const char *value) {
     if (s->target == &g_settings.mode) announce_mode();
     else if (s->target == &g_settings.paper_white_nits || s->target == &g_settings.peak_nits) announce_brightness();
     else if (s->target == &g_settings.scene_colour)
-        show_label(g_settings.scene_colour ? "HDR highlight colour: from the scene" : "HDR highlight colour: from the picture");
+        show_label(g_settings.scene_colour ? "Highlight colour: from the scene" : "Highlight colour: from the picture");
     else if (s->target == &g_settings.stretch_mix) {
         char label[96];
-        std::snprintf(label, sizeof label, "HDR real with %.0f%% stretched", g_settings.stretch_mix * 100);
+        std::snprintf(label, sizeof label, "Stretched share: %.0f%%", g_settings.stretch_mix * 100);
+        show_label(label);
+    } else if (s->target == &g_settings.sunlit_limit || s->target == &g_settings.sunlit_boost) {
+        char label[96];
+        if (g_settings.sunlit_limit) std::snprintf(label, sizeof label, "Calm sunlit surfaces: ON, boost %.0f%%", g_settings.sunlit_boost * 100);
+        else std::snprintf(label, sizeof label, "Calm sunlit surfaces: OFF");
+        show_label(label);
+    } else if (s->target == &g_settings.spray_brightness) {
+        char label[96];
+        std::snprintf(label, sizeof label, "Rain spray brightness: %.0f%%", g_settings.spray_brightness * 100);
         show_label(label);
     } else if (s->target == &g_settings.saturation || s->target == &g_settings.shadow_depth) {
         char label[96];
-        std::snprintf(label, sizeof label, "HDR saturation %.0f%%, shadow depth %.1f", g_settings.saturation * 100, g_settings.shadow_depth);
+        if (s->target == &g_settings.saturation) std::snprintf(label, sizeof label, "Saturation: %.0f%%", g_settings.saturation * 100);
+        else std::snprintf(label, sizeof label, "Shadow depth: %.1f", g_settings.shadow_depth);
         show_label(label);
     }
     notify(id);
@@ -1414,23 +1518,33 @@ void after_draw(IDirect3DDevice9 *dev, const char *call, UINT count) {
     release(target);
 }
 
+/* The limit of the rain spray for one draw call. With HDR off the spray is only cut at white, as without the add-on. */
+struct LimitSpray : rain_spray::Draw {
+    explicit LimitSpray(IDirect3DDevice9 *dev) : Draw(dev, mw::g_frame_on, g_settings.mode == MODE_OFF ? 1.0f : g_settings.spray_brightness) {}
+};
+
 HRESULT STDMETHODCALLTYPE draw_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT start, UINT count) {
+    LimitSpray limit(dev);
     HRESULT hr = g_draw(dev, type, start, count);
     after_draw(dev, "DrawPrimitive", count);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE draw_indexed_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, INT base, UINT min, UINT vertices, UINT start, UINT count) {
+    LimitSpray limit(dev);
     HRESULT hr = g_draw_indexed(dev, type, base, min, vertices, start, count);
     after_draw(dev, "DrawIndexedPrimitive", count);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE draw_up_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride) {
+    LimitSpray limit(dev);
     HRESULT hr = g_draw_up(dev, type, count, data, stride);
     after_draw(dev, "DrawPrimitiveUP", count);
+    if (SUCCEEDED(hr)) text_start::after_draw_up(dev, count);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE draw_indexed_up_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT min, UINT vertices, UINT count, const void *indices,
                                                D3DFORMAT format, const void *data, UINT stride) {
+    LimitSpray limit(dev);
     HRESULT hr = g_draw_indexed_up(dev, type, min, vertices, count, indices, format, data, stride);
     after_draw(dev, "DrawIndexedPrimitiveUP", count);
     return hr;
@@ -1489,11 +1603,12 @@ void check_toggle_key() {
         show_label("HDR capture: recording the next frame");
         log_line("Capture key: recording the next frame.");
     }
-    static bool mode_down = false, saturation_down = false, shadow_down = false, colour_down = false, mix_down = false;
+    static bool mode_down = false, saturation_down = false, shadow_down = false, colour_down = false, mix_down = false, sunlit_down = false;
     static const float kSaturationSteps[] = {0.0f, 0.1f, 0.2f, 0.3f, 0.5f};
     static const float kShadowSteps[] = {0.0f, 0.2f, 0.4f, 0.6f, 0.8f};
     static const float kMixSteps[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
     if (pressed(g_settings.toggle_key, mode_down)) toggle();
+    if (pressed(g_settings.sunlit_key, sunlit_down)) menu::set("HDR.SunlitLimit", g_settings.sunlit_limit ? "0" : "1");
     if (pressed(g_settings.mix_key, mix_down)) step("HDR.StretchMix", g_settings.stretch_mix, kMixSteps, 5);
     if (pressed(g_settings.saturation_key, saturation_down)) step("HDR.Saturation", g_settings.saturation, kSaturationSteps, 5);
     if (pressed(g_settings.shadow_key, shadow_down)) step("HDR.ShadowDepth", g_settings.shadow_depth, kShadowSteps, 5);
@@ -1541,6 +1656,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     back->Release();
     if (FAILED(hr)) return fail("StretchRect into the shared texture", hr), false;
     ID3D11ShaderResourceView *scene = g_settings.mode == MODE_SCENE && from_frame16 ? copy_scene(dev9) : nullptr;
+    ID3D11ShaderResourceView *before_text = scene ? text_start::take_view() : nullptr;
     if (s.done9) {
         s.done9->Issue(D3DISSUE_END);
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
@@ -1548,7 +1664,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     static int frame = 0;
     if (frame == 0) announce_mode();
     if (g_settings.capture_frame > 0 && frame == g_settings.capture_frame) capture::g_requested = true;
-    if (!draw_output(s, scene, g_settings.mode)) return false;
+    if (!draw_output(s, scene, before_text, g_settings.mode)) return false;
     frame++;
     /* The first frame, then every ten seconds, whatever the frame rate. */
     static DWORD last_report = 0;
@@ -1610,7 +1726,8 @@ HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *dev, const RECT *src, c
 HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
     if (dev == g_out.source.dev9) {
         release_size_dependent(g_out.source);
-        release_scene9();
+        g_scene.release9();
+        g_before_text.release9();
     }
     mw::before_reset();
     return g_reset(dev, params);

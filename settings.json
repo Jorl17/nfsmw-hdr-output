@@ -7,11 +7,12 @@
     "games": [ { "name": "Need for Speed Most Wanted", "exe": [ "speed.exe" ] } ]
   },
   "pages": [
-    { "id": "hdr", "title": "@page.hdr", "section": "display" }
+    { "id": "hdr", "title": "@page.hdr", "section": "display" },
+    { "id": "surfaces", "title": "@page.surfaces", "section": "display" }
   ],
   "settings": [
     {
-      "id": "HDR.Mode", "type": "choice", "default": 1,
+      "id": "HDR.Mode", "page": "hdr", "type": "choice", "default": 1,
       "choices": [
         { "value": 1, "label": "@mode.real" },
         { "value": 0, "label": "@mode.stretched" },
@@ -21,7 +22,7 @@
       "control": [ "cycler" ], "storage": "native"
     },
     {
-      "id": "HDR.PaperWhiteNits", "type": "int", "default": 0,
+      "id": "HDR.PaperWhiteNits", "page": "hdr", "type": "int", "default": 0,
       "min": 0, "max": 1000, "step": 10, "unit": "nits",
       "special": [ { "value": 0, "label": "@paperwhite.windows" } ],
       "label": "@paperwhite", "description": "@paperwhite.description",
@@ -29,7 +30,7 @@
       "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
     },
     {
-      "id": "HDR.PeakNits", "type": "int", "default": 0,
+      "id": "HDR.PeakNits", "page": "hdr", "type": "int", "default": 0,
       "min": 0, "max": 4000, "step": 50, "unit": "nits",
       "special": [ { "value": 0, "label": "@peak.display" } ],
       "label": "@peak", "description": "@peak.description",
@@ -37,39 +38,59 @@
       "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
     },
     {
-      "id": "HDR.SceneColour", "type": "bool", "default": 1,
+      "id": "HDR.SceneColour", "page": "hdr", "type": "bool", "default": 1,
       "label": "@scenecolour", "description": "@scenecolour.description",
       "storage": "native",
       "enabledIf": { "setting": "HDR.Mode", "equals": 1 }
     },
     {
-      "id": "HDR.StretchMix", "type": "float", "default": 0.5,
+      "id": "HDR.StretchMix", "page": "hdr", "type": "float", "default": 0.5,
       "min": 0.0, "max": 1.0, "step": 0.05, "decimals": 2,
       "label": "@mix", "description": "@mix.description",
       "control": [ "slider" ], "storage": "native",
       "enabledIf": { "setting": "HDR.Mode", "equals": 1 }
     },
     {
-      "id": "HDR.Saturation", "type": "float", "default": 0.0,
+      "id": "HDR.Saturation", "page": "hdr", "type": "float", "default": 0.0,
       "min": 0.0, "max": 1.0, "step": 0.05, "decimals": 2,
       "label": "@saturation", "description": "@saturation.description",
       "control": [ "slider" ], "storage": "native",
       "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
     },
     {
-      "id": "HDR.ShadowDepth", "type": "float", "default": 0.0,
+      "id": "HDR.ShadowDepth", "page": "hdr", "type": "float", "default": 0.0,
       "min": 0.0, "max": 1.0, "step": 0.1, "decimals": 2,
       "label": "@shadows", "description": "@shadows.description",
       "control": [ "slider" ], "storage": "native",
       "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
     },
     {
-      "id": "HDR.UpgradeScene", "type": "bool", "default": 1,
+      "id": "HDR.SunlitLimit", "page": "surfaces", "type": "bool", "default": 0,
+      "label": "@sunlit", "description": "@sunlit.description",
+      "storage": "native",
+      "enabledIf": { "setting": "HDR.Mode", "equals": 1 }
+    },
+    {
+      "id": "HDR.SunlitBoost", "page": "surfaces", "type": "float", "default": 0.3,
+      "min": 0.0, "max": 1.0, "step": 0.05, "decimals": 2,
+      "label": "@sunlitboost", "description": "@sunlitboost.description",
+      "control": [ "slider" ], "storage": "native",
+      "enabledIf": { "setting": "HDR.Mode", "equals": 1 }
+    },
+    {
+      "id": "HDR.SprayBrightness", "page": "surfaces", "type": "float", "default": 0.5,
+      "min": 0.1, "max": 1.0, "step": 0.05, "decimals": 2,
+      "label": "@spray", "description": "@spray.description",
+      "control": [ "slider" ], "storage": "native",
+      "enabledIf": { "setting": "HDR.Mode", "notEquals": 3 }
+    },
+    {
+      "id": "HDR.UpgradeScene", "page": "hdr", "type": "bool", "default": 1,
       "label": "@upgrade", "description": "@upgrade.description",
       "apply": "restart", "storage": "native"
     },
     {
-      "id": "HDR.HighlightPower", "type": "float", "default": 4.0,
+      "id": "HDR.HighlightPower", "page": "hdr", "type": "float", "default": 4.0,
       "min": 1.0, "max": 8.0, "step": 0.5, "decimals": 1,
       "label": "@power", "description": "@power.description",
       "visibility": "file", "storage": "native"
