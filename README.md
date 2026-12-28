@@ -1,13 +1,13 @@
 # HDR Output for Need for Speed Most Wanted (2005)
 
-Real HDR for the PC version of Need for Speed Most Wanted. Headlights, tail lights, reflections, the sun and its glow become brighter than white on an HDR screen, with the light that the game itself calculates. Text, menus and everything up to white keep their normal brightness.
+Real HDR for the PC version of Need for Speed Most Wanted. Headlights, tail lights, reflections and the glow of the sun become brighter than white on an HDR screen, with the light that is calculated in the game. Text, menus and everything up to white keep their normal brightness.
 
-It is not a filter over the finished picture: the game draws its whole frame in 16-bit colour, so the light above white is still there when it reaches your screen.
+It is not a filter over the finished picture: the whole frame is drawn in 16-bit colour, so the light above white is still there when it reaches your screen.
 
 ## What you need
 
-- Need for Speed Most Wanted, `speed.exe` version **1.3**. In another version the add-on does not touch the game's memory, and real HDR does not work.
-- [Fusion Fix](https://fusionfix.io/games/nfsmw) for Most Wanted, which also loads the add-on. Set its Display Mode to Borderless Fullscreen. In exclusive fullscreen the add-on waits and says so in its log.
+- Need for Speed Most Wanted, `speed.exe` version **1.3**. In another version we do not change the memory of the game, and real HDR does not work.
+- [Fusion Fix](https://fusionfix.io/games/nfsmw) for Most Wanted, which also loads the add-on. Set its Display Mode to Borderless Fullscreen. In exclusive fullscreen nothing happens, and you find a line about it in the log.
 - Windows 10 or 11 with HDR turned on for the display.
 - NVIDIA RTX HDR and Windows Auto HDR turned off for the game, because this add-on shows HDR itself.
 
@@ -18,7 +18,7 @@ It is not a filter over the finished picture: the game draws its whole frame in 
 3. Turn on HDR for the display in Windows and start the game.
 4. Press F9 to switch between real HDR, stretched HDR and off, and compare.
 
-To remove it, delete the two files. When something does not work, `scripts\AppRecipes.HdrOutput.NFSMW.log` says why, and the game shows its picture as before.
+To remove it, delete the two files. When something does not work, `scripts\AppRecipes.HdrOutput.NFSMW.log` contains the reason, and you see the game as before.
 
 I install my own setup with [App Recipes](https://github.com/Jorl17/app-recipes), my personal tool that puts a whole modded game together from a recipe. You do not need it for this add-on.
 
@@ -29,13 +29,13 @@ The settings are in the game under Options > Plugins > HDR Output, and in the `.
 | Key | Setting | Default |
 |---|---|---|
 | F9 | real HDR, stretched HDR or off | real |
-| F8 | highlights take their colour from the game's light, so tail lights stay red | on |
+| F8 | highlights have the colour of the light in the game, so tail lights stay red | on |
 | F7 | how much of the stretched boost is mixed into real HDR | 50 % |
 | F10 | saturation. Yellows and browns stay as they are | 30 % |
 | F11 | deeper shadows | off |
 | F5 | sidewalks and walls in the sun get less of the boost | on, 50 % |
 
-**Set the peak brightness to that of your screen.** "Peak Brightness" is how bright the brightest highlights get. The default is 1000 nits. If your screen can show less, bright highlights lose detail until you set its own value. "Display" uses the value that the screen reports to Windows, but some screens report a wrong one. The brightness of white follows the setting for SDR content in Windows.
+**Set the peak brightness to that of your screen.** "Peak Brightness" is how bright the brightest highlights get. The default is 1000 nits. If your screen can show less, bright highlights lose detail until you set the value of your screen. "Display" uses the value that the screen reports to Windows, but some screens report a wrong one. The brightness of white follows the setting for SDR content in Windows.
 
 "Real HDR Rendering" applies after a restart of the game.
 
@@ -47,9 +47,9 @@ Most Wanted calculates light brighter than white, but it draws into images with 
 
 Three things need extra care:
 
-- **Rain.** The spray behind cars on wet roads would be almost twice as bright as white. `rain_spray.h` draws it with a limited copy of the game's shader. The mist has the same image as tyre smoke, so in the rain tyre smoke is limited too.
+- **Rain.** The spray behind cars on wet roads would be almost twice as bright as white. `rain_spray.h` draws it with a limited copy of the shader of the game. The mist has the same image as tyre smoke, so in the rain tyre smoke is limited too.
 - **Surfaces in the sun.** The colour filter of the game shows sidewalks as nearly white, so they would get much of the boost. `sunlit_surface` in the shader finds them.
-- **Text and menus.** They are drawn over the world. We copy the picture right before that, and pixels that changed afterwards keep their own colour.
+- **Text and menus.** They are drawn over the world. We copy the picture right before that, and pixels that changed afterwards keep the new colour.
 
 | Address in `speed.exe` 1.3 | What it is |
 |---|---|
@@ -59,7 +59,7 @@ Three things need extra care:
 | `0x00982BDC` | the Direct3D 9 device of the game |
 | `0x008F9AE8` | the format of the scene. We only read it, to recognise version 1.3 |
 
-For changes to the settings pages: an options screen of the game has ten rows, so each page must stay below ten settings. No row may depend on another row of its page with `enabledIf`, because [Fusion Fix](https://fusionfix.io/games/nfsmw) builds the page again each time.
+For changes to the settings pages: an options screen of the game has ten rows, so each page must stay below ten settings. No row may depend on another row of the same page with `enabledIf`, because [Fusion Fix](https://fusionfix.io/games/nfsmw) builds the page again each time.
 
 ## Build and tests
 
