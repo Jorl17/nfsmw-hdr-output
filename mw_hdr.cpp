@@ -35,7 +35,10 @@
 #include <algorithm>
 #include <utility>
 #include "asi_settings.h"
+#include "image_file.h"
 #include "label_text.h"
+#include "mirror_picture.h"
+#include "mirror_resolution.h"
 #include "rain_spray.h"
 
 namespace {
@@ -75,6 +78,8 @@ struct Settings {
     bool sunlit_limit = true;      // sunlit surfaces, such as sidewalks, get only sunlit_boost of the highlight boost
     float sunlit_boost = 0.5f;     // 0 to 1
     int sunlit_key = VK_F5;
+    int mirror_resolution = 0;     // width and height of the rear-view mirror's image, 0: its size on the screen
+    bool mirror_detail = false;    // the rear-view mirror shows the scenery of the main view, not the reduced one
     int capture_frame = 0;         // test: start a capture by itself at this frame (0: only with the capture key)
     int saturation_key = VK_F10, shadow_key = VK_F11, colour_key = VK_F8, mix_key = VK_F7;
 };
@@ -119,6 +124,8 @@ void read_settings() {
     g_settings.sunlit_boost = std::clamp(ini_float(ini, "SunlitBoost", g_settings.sunlit_boost), 0.0f, 1.0f);
     g_settings.sunlit_key = (int)GetPrivateProfileIntA("HDR", "SunlitKey", VK_F5, ini);
     g_settings.mix_key = (int)GetPrivateProfileIntA("HDR", "StretchMixKey", VK_F7, ini);
+    g_settings.mirror_resolution = (int)GetPrivateProfileIntA("HDR", "MirrorResolution", 0, ini);
+    g_settings.mirror_detail = GetPrivateProfileIntA("HDR", "MirrorDetail", 0, ini) != 0;
     g_settings.capture_frame = (int)GetPrivateProfileIntA("Test", "CaptureFrame", 0, ini);
 }
 
@@ -134,6 +141,7 @@ cbuffer Tone : register(b0) {
     float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float sunlit;
     float scene_colour; float saturation; float shadow_depth; float stretch_mix;
     float has_before_text; float3 unused;
+    float4 mirror_area; // left, top, right and bottom of the rear-view mirror in the picture, 0 to 1. All 0 without a mirror
 };
 
 // Not a number or infinite, read from the bits: the compiler may assume floats are finite and drop isnan() and isinf().
@@ -177,9 +185,12 @@ float saturation_weight(float3 c, float brightest) {
     return 1.0 - max(yellow, orange * dark);
 }
 
+bool in_mirror_area(float2 uv) { return all(uv >= mirror_area.xy) && all(uv < mirror_area.zw); }
+
 // Samples of the game's curve from scene to picture, as averages of log brightness: in the midtones (target 0) and
 // in the bright areas below white (target 1), each (log picture, log scene, share). Target 2 has the average log
-// brightness of the whole picture and scene.
+// brightness of the whole picture and scene. The first two targets leave out the rear-view mirror, so that the curve is the
+// same with and without it.
 struct Ratios { float4 mid : SV_Target0; float4 high : SV_Target1; float4 all : SV_Target2; };
 Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
@@ -187,8 +198,9 @@ Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float bad = bad_scene(s) ? 1.0 : 0.0;
     float yh = bad > 0.5 ? 0.0 : luma(max(s, 0.0));
     float ls = log(max(ys, 1e-5)), lh = log(max(yh, 1e-5));
-    float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
-    float h = (ys > 0.6 && ys < 0.95 && yh > 1e-4) ? 1.0 : 0.0;
+    bool usable = yh > 1e-4 && !in_mirror_area(uv);
+    float m = (usable && ys > 0.02 && ys < 0.35) ? 1.0 : 0.0;
+    float h = (usable && ys > 0.6 && ys < 0.95) ? 1.0 : 0.0;
     Ratios r;
     r.mid = float4(m * ls, m * lh, m, m * (ls - lh) * (ls - lh)); // w: for the scatter of the ratio
     r.high = float4(h * ls, h * lh, h, (bad < 0.5 && any(s < -0.001)) ? 1.0 : 0.0); // w: the share of negative light
@@ -312,6 +324,8 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     return float4(hdr * paper, 1.0);
 }
 )";
+
+const UINT kToneFloats = 20; // the size of the constant buffer Tone in the shader
 
 typedef HRESULT(WINAPI *D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR, LPCSTR,
                                       UINT, UINT, ID3DBlob **, ID3DBlob **);
@@ -591,7 +605,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     sampler.MaxLOD = D3D11_FLOAT32_MAX; // the ratios are read from the last mip level
     g_out.dev11->CreateSamplerState(&sampler, &g_out.sampler);
     D3D11_BUFFER_DESC buffer = {};
-    buffer.ByteWidth = 64;
+    buffer.ByteWidth = kToneFloats * sizeof(float);
     buffer.Usage = D3D11_USAGE_DYNAMIC;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -664,6 +678,7 @@ const uintptr_t kVisualTreatment = 0x00901828;     // g_VisualTreatment
 const uintptr_t kBackBuffer = 0x00982A28;          // IDirect3DSurface9 *: the target the world and the post passes draw into
 const uintptr_t kCreatePostTargets = 0x006C2E60;   // creates the post-process targets, on setup and after a reset
 const uintptr_t kSetupDevice = 0x006BD7C0;         // reads the back buffer into kBackBuffer, then calls kCreatePostTargets
+const uintptr_t kMirrorWidth = 0x008F9008, kMirrorHeight = 0x008F900C; // of the rear-view mirror's texture
 const uintptr_t kFormatReads[2] = {0x006C3000, 0x006C309D};
 const unsigned char kFormatReadCode[2][6] = {{0x8B, 0x15, 0xE8, 0x9A, 0x8F, 0x00}, {0x8B, 0x0D, 0xE8, 0x9A, 0x8F, 0x00}};
 
@@ -698,6 +713,18 @@ IDirect3DSurface9 *scene_surface() { return g_game_known ? *(IDirect3DSurface9 *
 IDirect3DSurface9 *g_frame16 = nullptr;    // in kBackBuffer while the swap is on; the game owns it
 IDirect3DSurface9 *g_real_back = nullptr;  // the device's back buffer, which the game would otherwise draw into; ours
 bool g_frame_on = false;
+
+/* Lets the call instruction at `address` go to `to`, when it goes to `from` now. */
+bool redirect_call(uintptr_t address, uintptr_t from, const void *to) {
+    unsigned char *call = (unsigned char *)address;
+    if (!g_game_known || call[0] != 0xE8 || (uintptr_t)(call + 5) + *(const int *)(call + 1) != from) return false;
+    DWORD old;
+    VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old);
+    *(int *)(call + 1) = (int)((uintptr_t)to - (uintptr_t)(call + 5));
+    VirtualProtect(call + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    return true;
+}
 
 /* Puts a 16-bit float target in kBackBuffer when the device can render, multisample and copy it as the game needs:
  * the game copies kBackBuffer into its 8-bit textures for the bloom and the colour filter. */
@@ -740,13 +767,26 @@ void before_reset() {
     g_frame_on = false;
 }
 
+/* Sets the size with which the game creates the rear-view mirror's texture, after the post-process targets. */
+void set_mirror_resolution() {
+    IDirect3DSurface9 *frame = *(IDirect3DSurface9 *volatile *)kBackBuffer;
+    int *width = (int *)kMirrorWidth, *height = (int *)kMirrorHeight;
+    static const bool known = *width == mirror_resolution::kOriginal && *height == mirror_resolution::kOriginal;
+    if (!known) return log_line("Rear-view mirror: its size is not the one of the original game (%dx%d), so we leave it alone.", *width, *height);
+    if (!frame) return;
+    D3DSURFACE_DESC d;
+    frame->GetDesc(&d);
+    *width = *height = mirror_resolution::size_for((int)d.Height, g_settings.mirror_resolution);
+}
+
 typedef void(__cdecl *CreatePostTargetsFn)();
 CreatePostTargetsFn g_create_post_targets;
 
 /* In place of the game's call from its device setup, which comes right after the game read the back buffer into
- * kBackBuffer and before it fills its table of render targets from it: swap in the 16-bit target, then create the
- * post-process targets as the game does. */
+ * kBackBuffer and before it creates the rear-view mirror and fills its table of render targets: set the resolution of
+ * the mirror, swap in the 16-bit target, then create the post-process targets as the game does. */
 void __cdecl create_post_targets_hook() {
+    set_mirror_resolution();
     if (g_settings.enabled && g_settings.upgrade_scene) swap_back_buffer(*(IDirect3DDevice9 *volatile *)kDevice);
     g_create_post_targets();
     log_line("Game targets created: FSAA level %d, bloom %d, visual treatment %d, frame in %s.", read_int(kFSAALevel), read_int(kOverBright),
@@ -757,21 +797,11 @@ void __cdecl create_post_targets_hook() {
 void install() {
     g_game_known = code_matches();
     if (!g_game_known) return log_line("Real HDR: speed.exe is not the 1.3 we know; the frame stays in 8-bit.");
-    if (!g_settings.upgrade_scene) return log_line("Real HDR: off (UpgradeScene = 0); the frame stays in 8-bit.");
-    unsigned char *code = (unsigned char *)kSetupDevice;
-    for (int i = 0; i < 0x400; i++) {
-        if (code[i] != 0xE8) continue;
-        uintptr_t target = (uintptr_t)(code + i + 5) + *(const int *)(code + i + 1);
-        if (target != kCreatePostTargets) continue;
-        g_create_post_targets = (CreatePostTargetsFn)target;
-        DWORD old;
-        VirtualProtect(code + i + 1, 4, PAGE_EXECUTE_READWRITE, &old);
-        *(int *)(code + i + 1) = (int)((uintptr_t)create_post_targets_hook - (uintptr_t)(code + i + 5));
-        VirtualProtect(code + i + 1, 4, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), code + i, 5);
-        return log_line("Real HDR: hooked the game's device setup at %p.", (void *)(code + i));
-    }
-    log_line("Real HDR: the game's device setup was not found; the frame stays in 8-bit.");
+    if (!g_settings.upgrade_scene) log_line("Real HDR: off (UpgradeScene = 0); the frame stays in 8-bit.");
+    g_create_post_targets = (CreatePostTargetsFn)kCreatePostTargets;
+    for (uintptr_t at = kSetupDevice; at < kSetupDevice + 0x400; at++)
+        if (redirect_call(at, kCreatePostTargets, (void *)create_post_targets_hook)) return log_line("Hooked the game's device setup at %p.", (void *)at);
+    log_line("The game's device setup was not found; the frame stays in 8-bit, and the rear-view mirror in its original resolution.");
 }
 } // namespace mw
 
@@ -857,10 +887,7 @@ void __cdecl copy_before_bloom() {
  * pushfd; call copy_before_bloom; popfd; popad; jmp kFunction". Compiled code may rely on registers that a C++
  * function in between would change. */
 void install() {
-    unsigned char *call = (unsigned char *)kCall;
     if (!mw::g_game_known) return log_line("Bloom: not speed.exe 1.3; the world is copied at Present.");
-    if (call[0] != 0xE8 || (uintptr_t)(call + 5) + *(const int *)(call + 1) != kFunction)
-        return log_line("Bloom: the call at %p is not the one we know; the world is copied at Present.", (void *)call);
     unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!stub) return log_line("Bloom: could not allocate the stub; the world is copied at Present.");
     stub[0] = 0x60;                                                            // pushad
@@ -871,12 +898,9 @@ void install() {
     stub[8] = 0x61;                                                            // popad
     stub[9] = 0xE9;                                                            // jmp kFunction
     *(int *)(stub + 10) = (int)(kFunction - (uintptr_t)(stub + 14));
-    DWORD old;
-    VirtualProtect(call + 1, 4, PAGE_EXECUTE_READWRITE, &old);
-    *(int *)(call + 1) = (int)((uintptr_t)stub - (uintptr_t)(call + 5));
-    VirtualProtect(call + 1, 4, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), call, 5);
-    log_line("Bloom: the world is copied before the bloom (the call at %p goes through a stub that keeps the registers).", (void *)call);
+    if (!mw::redirect_call(kCall, kFunction, stub))
+        return log_line("Bloom: the call at %p is not the one we know; the world is copied at Present.", (void *)kCall);
+    log_line("Bloom: the world is copied before the bloom (the call at %p goes through a stub that keeps the registers).", (void *)kCall);
 }
 } // namespace bloom
 
@@ -959,6 +983,265 @@ bool read_texel(ID3D11Texture2D *tex, UINT level, UINT x, UINT y, float out[4]) 
     return ok;
 }
 
+/* The pixels of a render target of the game's device, or an empty picture. */
+image_file::Image read_pixels(IDirect3DDevice9 *dev, IDirect3DSurface9 *from) {
+    D3DSURFACE_DESC d;
+    from->GetDesc(&d);
+    IDirect3DSurface9 *copy = nullptr;
+    D3DLOCKED_RECT r;
+    image_file::Image image;
+    if (SUCCEEDED(dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &copy, nullptr)) &&
+        SUCCEEDED(dev->GetRenderTargetData(from, copy)) && SUCCEEDED(copy->LockRect(&r, nullptr, D3DLOCK_READONLY))) {
+        image = image_file::make(d.Width, d.Height);
+        for (UINT y = 0; y < d.Height; y++) {
+            const char *row = (const char *)r.pBits + y * r.Pitch;
+            for (UINT x = 0; x < d.Width; x++)
+                for (int c = 0; c < 4; c++)
+                    image.at(x, y)[c] = d.Format == D3DFMT_A16B16G16R16F ? half_to_float(((const unsigned short *)row)[x * 4 + c])
+                                                                         : ((const unsigned char *)row)[x * 4 + (c < 3 ? 2 - c : 3)] / 255.0f;
+        }
+        copy->UnlockRect();
+    }
+    release(copy);
+    return image;
+}
+
+/* The rear-view mirror. The game draws the view behind the car into a texture of its own and then draws that texture over
+ * the finished picture, before the rest of its HUD, as one triangle fan with positions from -1 to 1. We give it a better
+ * target for the view, and draw our own picture of the view in its place, see mirror_picture.h. */
+namespace mirror {
+const uintptr_t kTexture = 0x00982A7C;         // IDirect3DTexture9 *
+const uintptr_t kTarget = 0x00982A80;          // IDirect3DSurface9 *: level 0 of the texture, into which the game draws the view
+const uintptr_t kDepth = 0x00982A84;           // IDirect3DSurface9 *: its depth buffer
+const uintptr_t kCreateCall = 0x006BD810, kCreate = 0x006BCFA0; // creates the three, before the game fills its table of targets
+const uintptr_t kCurrentEffect = 0x00982C80, kFilterEffect = 0x0093DEB8; // the effect of the current draw, and the colour filter's
+const uintptr_t kSceneryCall = 0x006BFE5E, kChooseScenery = 0x004FAE40;  // sets which scenery a view shows
+const uintptr_t kView = 0x00919730;            // the view of the mirror
+
+/* A part of the picture, from 0 to 1 in both directions. */
+struct Area {
+    float left, top, right, bottom;
+};
+Area g_area = {};      // in this frame, empty without a mirror
+Area g_last_area = {}; // where it was drawn last, for the log
+unsigned g_frames = 0, g_filtered = 0; // frames with a mirror since the last report, and those with the colour filter
+
+mirror_picture::Picture g_picture;
+mirror_picture::Filter g_filter; // of this frame, when g_filter_known
+bool g_filter_known = false;
+bool g_drawing = false; // during our own draws
+
+IDirect3DBaseTexture9 *game_texture() { return mw::g_game_known ? *(IDirect3DBaseTexture9 *volatile *)kTexture : nullptr; }
+
+typedef void(__cdecl *CreateFn)();
+
+/* In place of the game's call that creates the mirror: put our target and depth buffer in the place of the game's. The
+ * game releases them before a reset like its own. Its texture stays, and we recognise the draw of the mirror by it. */
+void __cdecl create_hook() {
+    ((CreateFn)kCreate)();
+    if (!g_settings.enabled || !mw::g_frame_on) return;
+    IDirect3DSurface9 **target = (IDirect3DSurface9 **)kTarget, **depth = (IDirect3DSurface9 **)kDepth;
+    D3DSURFACE_DESC d;
+    if (!*target || !*depth || FAILED((*target)->GetDesc(&d))) return;
+    if (!g_picture.create(*(IDirect3DDevice9 *volatile *)mw::kDevice, d.Width))
+        return log_line("Rear-view mirror: the 16-bit target could not be created, so it stays as in the original game.");
+    (*target)->Release();
+    (*depth)->Release();
+    *target = g_picture.target();
+    *depth = g_picture.depth();
+    (*target)->AddRef();
+    (*depth)->AddRef();
+}
+
+typedef void(__cdecl *ChooseSceneryFn)(void *view, unsigned char *slot, unsigned flags);
+
+/* With MirrorDetail, the mirror shows the scenery that the main view shows. The game otherwise gives it only the objects
+ * and the simple models that it has for reflections. The flags are at 0x84 of the slot, and these are those of the main
+ * view. Bits 0 and 2 stand for split screen and drag races, so they stay. */
+void __cdecl choose_scenery_hook(void *view, unsigned char *slot, unsigned flags) {
+    ((ChooseSceneryFn)kChooseScenery)(view, slot, flags);
+    unsigned &chosen = *(unsigned *)(slot + 0x84);
+    if ((uintptr_t)view == kView) chosen = (chosen & 0x5) | 0x6012;
+}
+
+void install() {
+    if (!mw::g_game_known) return;
+    if (!mw::redirect_call(kCreateCall, kCreate, (void *)create_hook))
+        log_line("Rear-view mirror: its setup is not the one we know, so it stays as in the original game.");
+    if (g_settings.mirror_detail)
+        log_line("Rear-view mirror: the scenery of the main view %s.",
+                 mw::redirect_call(kSceneryCall, kChooseScenery, (void *)choose_scenery_hook) ? "is on" : "could not be turned on");
+}
+
+void before_reset() {
+    g_picture.release();
+    release(g_filter.shader);
+    release(g_filter.curves);
+    g_filter_known = false;
+}
+
+/* Keeps the colour filter with its settings of this frame, when this pixel shader is the filter. */
+void remember_filter(IDirect3DDevice9 *dev) {
+    IDirect3DPixelShader9 *shader = nullptr;
+    dev->GetPixelShader(&shader);
+    if (!shader) return;
+    if (shader != g_filter.shader) {
+        const uint64_t hash = shader_code::hash_of(shader);
+        if (hash != mirror_picture::kFilterHash) {
+            static bool told = false;
+            if (!told) log_line("Rear-view mirror: shown without the colour filter, because the filter is not the one we know (%016llX).", (unsigned long long)hash);
+            told = true;
+            return release(shader);
+        }
+        release(g_filter.shader);
+        g_filter.shader = shader;
+        shader->AddRef();
+    }
+    release(shader);
+    release(g_filter.curves);
+    dev->GetTexture(3, &g_filter.curves);
+    dev->GetPixelShaderConstantF(0, g_filter.constants[0], 7);
+    g_filter_known = g_filter.curves != nullptr;
+}
+
+/* After a DrawPrimitiveUP: when the game ran its colour filter on the world, keep it for the mirror. */
+void after_draw_up(IDirect3DDevice9 *dev, UINT count) {
+    if (count != 2 || !g_picture.ready() || !mw::g_game_known) return;
+    const uintptr_t effect = *(volatile uintptr_t *)kCurrentEffect;
+    if (effect && effect == *(volatile uintptr_t *)kFilterEffect) remember_filter(dev);
+}
+
+/* True when a DrawPrimitiveUP with this state draws `mirror_texture` into the frame. */
+bool is_mirror(IDirect3DDevice9 *dev, IDirect3DBaseTexture9 *mirror_texture, D3DPRIMITIVETYPE type, UINT count) {
+    if (!mw::g_frame_on || !mirror_texture || type != D3DPT_TRIANGLEFAN || count != 2) return false;
+    IDirect3DBaseTexture9 *texture = nullptr;
+    IDirect3DSurface9 *target = nullptr;
+    dev->GetTexture(0, &texture);
+    dev->GetRenderTarget(0, &target);
+    const bool yes = texture == mirror_texture && target == mw::g_frame16;
+    release(texture);
+    release(target);
+    return yes;
+}
+
+/* The area that the triangle fan covers, for a frame of this size. */
+Area area_of(const void *vertices, UINT stride, UINT width, UINT height) {
+    float left = 1, top = 1, right = -1, bottom = -1;
+    for (UINT i = 0; i < 4; i++) {
+        const float *position = (const float *)((const char *)vertices + i * stride);
+        left = std::min(left, position[0]), right = std::max(right, position[0]);
+        top = std::min(top, -position[1]), bottom = std::max(bottom, -position[1]);
+    }
+    /* Direct3D 9 places the centre of a pixel half a pixel further to the top left than Direct3D 11. */
+    const float x = 0.5f / width, y = 0.5f / height;
+    return {(left + 1) / 2 + x, (top + 1) / 2 + y, (right + 1) / 2 + x, (bottom + 1) / 2 + y};
+}
+
+/* Draws the game's triangle fan with `image` into `target`, in place of the texture of the game. The game's own shader
+ * returns twice the brightness of the image, so we use ours. */
+HRESULT draw_image(IDirect3DDevice9 *dev, IDirect3DSurface9 *target, IDirect3DTexture9 *image, const void *vertices, UINT stride) {
+    if (target != mw::g_frame16) {
+        dev->SetDepthStencilSurface(nullptr);
+        dev->SetRenderTarget(0, target);
+    }
+    dev->SetTexture(0, image);
+    dev->SetPixelShader(g_picture.plain_shader());
+    mirror_picture::Picture::set_sampler(dev, 0);
+    return dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices, stride);
+}
+
+/* In place of the game's draw of the mirror. The mirror also goes into our copy of the world, with its light, and into the
+ * copy of the picture before text and menus, so the HDR output shows it like the rest of the world. False when the game
+ * must draw it itself. */
+bool draw(IDirect3DDevice9 *dev, const void *vertices, UINT stride) {
+    D3DSURFACE_DESC d;
+    mw::g_frame16->GetDesc(&d);
+    g_area = g_last_area = area_of(vertices, stride, d.Width, d.Height);
+    g_frames++;
+    if (!g_picture.ready()) return false;
+    const UINT width = (UINT)std::lround((g_area.right - g_area.left) * d.Width), height = (UINT)std::lround((g_area.bottom - g_area.top) * d.Height);
+    g_drawing = true;
+    bool drawn = false;
+    {
+        mirror_picture::SavedState state(dev, g_picture.state());
+        if (g_picture.make(dev, width, height, g_filter_known ? &g_filter : nullptr)) {
+            g_filtered += g_filter_known;
+            state.restore();
+            drawn = SUCCEEDED(draw_image(dev, mw::g_frame16, g_picture.shown(), vertices, stride));
+            if (g_scene_copied_before_bloom) draw_image(dev, g_scene.shared9_surface, g_picture.light(), vertices, stride);
+            if (text_start::g_copied) draw_image(dev, g_before_text.shared9_surface, g_picture.shown(), vertices, stride);
+        }
+    }
+    if (!drawn) {
+        /* The game draws its own texture, so it needs the view. */
+        IDirect3DSurface9 *level = nullptr;
+        ((IDirect3DTexture9 *)game_texture())->GetSurfaceLevel(0, &level);
+        if (level) dev->StretchRect(g_picture.target(), nullptr, level, nullptr, D3DTEXF_NONE);
+        release(level);
+    }
+    g_drawing = false;
+    return drawn;
+}
+
+/* At Present: the area of the mirror in this frame. */
+Area take_area() {
+    g_filter_known = false;
+    return std::exchange(g_area, Area{});
+}
+
+/* After a draw into our target: log what the game really draws into, once and after every change. */
+void log_target(IDirect3DDevice9 *dev, IDirect3DSurface9 *target) {
+    static D3DVIEWPORT9 told = {};
+    D3DVIEWPORT9 now = {};
+    dev->GetViewport(&now);
+    if (std::memcmp(&now, &told, sizeof now) == 0) return;
+    told = now;
+    D3DSURFACE_DESC colour = {}, z = {};
+    target->GetDesc(&colour);
+    IDirect3DSurface9 *depth = nullptr;
+    dev->GetDepthStencilSurface(&depth);
+    if (depth) depth->GetDesc(&z);
+    release(depth);
+    log_line("Rear-view mirror: the game draws into %ux%u, format %d, %d samples, with a depth buffer of %ux%u, format %d, %d samples. "
+             "Viewport %lu %lu %lu %lu.",
+             colour.Width, colour.Height, (int)colour.Format, (int)colour.MultiSampleType, z.Width, z.Height, (int)z.Format, (int)z.MultiSampleType,
+             (unsigned long)now.X, (unsigned long)now.Y, (unsigned long)now.Width, (unsigned long)now.Height);
+}
+} // namespace mirror
+
+/* The log line about the rear-view mirror: where it was drawn, and the picture and the HDR output at its centre. */
+void report_mirror(int frame, Source &src) {
+    const unsigned frames = std::exchange(mirror::g_frames, 0);
+    if (!frames) return;
+    const mirror::Area &a = mirror::g_last_area;
+    const float x = (a.left + a.right) / 2, y = (a.top + a.bottom) / 2;
+    float picture[4] = {}, out[4] = {};
+    read_texel(src.shared11, 0, (UINT)(src.width * x), (UINT)(src.height * y), picture);
+    ID3D11Texture2D *target = nullptr;
+    if (SUCCEEDED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target))) {
+        D3D11_TEXTURE2D_DESC td;
+        target->GetDesc(&td);
+        read_texel(target, 0, (UINT)(td.Width * x), (UINT)(td.Height * y), out);
+        release(target);
+    }
+    /* The picture is stored as blue, green, red. */
+    log_line("Frame %d: rear-view mirror in %u frames since the last report, %u with the colour filter, from (%.3f %.3f) to (%.3f %.3f) of the "
+             "picture; at its centre, picture %.3f %.3f %.3f, HDR output %.3f %.3f %.3f.",
+             frame, frames, std::exchange(mirror::g_filtered, 0), a.left, a.top, a.right, a.bottom, picture[2], picture[1], picture[0], out[0], out[1],
+             out[2]);
+    if (!mirror::g_picture.light_surface()) return;
+    const image_file::Image light = read_pixels(src.dev9, mirror::g_picture.light_surface());
+    float brightest = 0;
+    size_t above_white = 0;
+    for (size_t i = 0; i < light.rgba.size(); i += 4) {
+        const float top = std::max({light.rgba[i], light.rgba[i + 1], light.rgba[i + 2]});
+        brightest = std::max(brightest, top);
+        above_white += top > 1;
+    }
+    log_line("Frame %d: rear-view mirror shown in %ux%u; brightest light %.3f, %.2f %% of it above white.", frame, light.width, light.height, brightest,
+             light.rgba.empty() ? 0.0 : 400.0 * above_white / light.rgba.size());
+}
+
 /* For a few frames, the log gets the state of the game and of each step, so one run tells what happened. */
 void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
     RECT r = {};
@@ -994,6 +1277,7 @@ void report(int frame, Source &src, ID3D11ShaderResourceView *scene) {
     if (text_start::g_frames_copied || text_start::g_frames_estimated)
         log_line("Frame %d: highlight colour from the scene since the last report: text and menus found by comparing in %u frames, by estimate in %u.",
                  frame, std::exchange(text_start::g_frames_copied, 0), std::exchange(text_start::g_frames_estimated, 0));
+    report_mirror(frame, src);
     rain_spray::Counts spray = rain_spray::take_counts();
     if (spray.splash || spray.mist || spray.unreadable || spray.failed)
         log_line("Frame %d: rain spray since the last report: %u splash draws and %u mist draws limited to %.2f, %u mist draws left alone, "
@@ -1061,7 +1345,8 @@ void draw_label(ID3D11RenderTargetView *rtv, UINT width, UINT height) {
 
 /* Draws the HDR output into the swap chain's buffer, with the highlights from the scene (mode 1) or by expanding the
  * SDR picture (mode 0). */
-bool draw_output(Source &s, ID3D11ShaderResourceView *scene, ID3D11ShaderResourceView *before_text, int mode) {
+bool draw_output(Source &s, ID3D11ShaderResourceView *scene, ID3D11ShaderResourceView *before_text, const mirror::Area &mirror_area,
+                 int mode) {
     ID3D11ShaderResourceView *frame = s.shared_view;
     ID3D11Texture2D *target = nullptr;
     HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
@@ -1096,6 +1381,10 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, ID3D11ShaderResourc
         tone[11] = g_settings.stretch_mix;
         tone[12] = before_text ? 1.0f : 0.0f;
         tone[13] = tone[14] = tone[15] = 0.0f;
+        tone[16] = mirror_area.left;
+        tone[17] = mirror_area.top;
+        tone[18] = mirror_area.right;
+        tone[19] = mirror_area.bottom;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1345,8 +1634,8 @@ void *hook_code(void *function, void *hook);
  * read five pixels (the centre of the screen and four points a tenth of the screen around it) and log each draw that
  * changes one of them, with the new value and the draw's state: blend, alpha test, colour write, shaders, the
  * textures of stages 0 to 3 and the pixel shader constants c0 to c7. Each pixel and vertex shader involved is saved
- * as a file of its bytecode in scripts\HdrCapture, to be disassembled afterwards. Reading back each draw stalls the
- * frame, once. */
+ * as a file of its bytecode in scripts\HdrCapture, to be disassembled afterwards. The HDR output and the pictures of the
+ * rear-view mirror are saved there too. Reading back each draw stalls the frame, once. */
 namespace capture {
 typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
@@ -1438,6 +1727,7 @@ void after_draw(IDirect3DDevice9 *dev, const char *call, UINT count) {
     if (mw::g_frame_on) {
         IDirect3DSurface9 *now = nullptr;
         if (SUCCEEDED(dev->GetRenderTarget(0, &now)) && now == mw::g_real_back) g_back_buffer_draws++;
+        if (now && now == mirror::g_picture.target()) mirror::log_target(dev, now);
         release(now);
     }
     if (!g_active || !g_file) return;
@@ -1536,10 +1826,15 @@ HRESULT STDMETHODCALLTYPE draw_indexed_hook(IDirect3DDevice9 *dev, D3DPRIMITIVET
     return hr;
 }
 HRESULT STDMETHODCALLTYPE draw_up_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT count, const void *data, UINT stride) {
+    if (mirror::g_drawing) return g_draw_up(dev, type, count, data, stride);
+    if (mirror::is_mirror(dev, mirror::game_texture(), type, count) && mirror::draw(dev, data, stride)) return S_OK;
     LimitSpray limit(dev);
     HRESULT hr = g_draw_up(dev, type, count, data, stride);
     after_draw(dev, "DrawPrimitiveUP", count);
-    if (SUCCEEDED(hr)) text_start::after_draw_up(dev, count);
+    if (SUCCEEDED(hr)) {
+        text_start::after_draw_up(dev, count);
+        mirror::after_draw_up(dev, count);
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE draw_indexed_up_hook(IDirect3DDevice9 *dev, D3DPRIMITIVETYPE type, UINT min, UINT vertices, UINT count, const void *indices,
@@ -1562,6 +1857,60 @@ void install(IDirect3DDevice9 *dev) {
     log_line("Capture hooks: DrawPrimitive %s, DrawIndexedPrimitive %s, DrawPrimitiveUP %s, DrawIndexedPrimitiveUP %s.",
              g_draw ? "on" : "NOT HOOKED", g_draw_indexed ? "on" : "NOT HOOKED", g_draw_up ? "on" : "NOT HOOKED",
              g_draw_indexed_up ? "on" : "NOT HOOKED");
+}
+
+/* The HDR output of this frame. */
+image_file::Image read_output() {
+    ID3D11Texture2D *target = nullptr, *staging = nullptr;
+    image_file::Image image;
+    if (FAILED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target))) return image;
+    D3D11_TEXTURE2D_DESC d;
+    target->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = d.MiscFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(g_out.dev11->CreateTexture2D(&d, nullptr, &staging))) {
+        g_out.ctx->CopyResource(staging, target);
+        if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+            image = image_file::make(d.Width, d.Height);
+            for (UINT y = 0; y < d.Height; y++)
+                for (UINT i = 0; i < d.Width * 4; i++) image.at(0, y)[i] = half_to_float(((const unsigned short *)((const char *)m.pData + y * m.RowPitch))[i]);
+            g_out.ctx->Unmap(staging, 0);
+        }
+    }
+    release(staging);
+    release(target);
+    return image;
+}
+
+/* During a capture, before the frame is shown: save the HDR output, at a quarter of its size, and the pictures of the
+ * rear-view mirror in scripts\HdrCapture. In the .bmp files everything above white is cut, and the .pfm files have the
+ * exact values. */
+void save_pictures(IDirect3DDevice9 *dev, const mirror::Area &area) {
+    if (!g_active) return;
+    char path[MAX_PATH];
+    auto file = [&path](const char *name) {
+        std::snprintf(path, sizeof path, "%sHdrCapture\\%s", g_dir, name);
+        return path;
+    };
+    std::snprintf(path, sizeof path, "%sHdrCapture", g_dir);
+    CreateDirectoryA(path, nullptr);
+    const float white = g_paper_nits / 80.0f;
+    const image_file::Image output = read_output();
+    if (output.rgba.empty()) return log_line("Capture: the HDR output could not be read.");
+    bool saved = image_file::write_bmp(file("output.bmp"), image_file::reduce(output, 4), white, true);
+    if (area.right > area.left) {
+        const unsigned left = (unsigned)(area.left * output.width), top = (unsigned)(area.top * output.height);
+        const image_file::Image part = image_file::crop(output, left, top, (unsigned)(area.right * output.width) - left, (unsigned)(area.bottom * output.height) - top);
+        saved &= image_file::write_bmp(file("mirror-output.bmp"), part, white, true) && image_file::write_pfm(file("mirror-output.pfm"), part);
+        if (mirror::g_picture.light_surface()) {
+            const image_file::Image light = read_pixels(dev, mirror::g_picture.light_surface());
+            saved &= image_file::write_bmp(file("mirror-light.bmp"), light, 1, false) && image_file::write_pfm(file("mirror-light.pfm"), light) &&
+                     image_file::write_bmp(file("mirror-filtered.bmp"), read_pixels(dev, mirror::g_picture.shown_surface()), 1, false);
+        }
+    }
+    log_line("Capture: the pictures %s HdrCapture%s.", saved ? "are in" : "could not all be saved in", area.right > area.left ? "" : ", without a mirror in this frame");
 }
 
 /* At each Present: end a capture that ran during the frame, and start one when the key asked for it. */
@@ -1657,6 +2006,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (FAILED(hr)) return fail("StretchRect into the shared texture", hr), false;
     ID3D11ShaderResourceView *scene = g_settings.mode == MODE_SCENE && from_frame16 ? copy_scene(dev9) : nullptr;
     ID3D11ShaderResourceView *before_text = scene ? text_start::take_view() : nullptr;
+    const mirror::Area mirror_area = mirror::take_area();
     if (s.done9) {
         s.done9->Issue(D3DISSUE_END);
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
@@ -1664,7 +2014,8 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     static int frame = 0;
     if (frame == 0) announce_mode();
     if (g_settings.capture_frame > 0 && frame == g_settings.capture_frame) capture::g_requested = true;
-    if (!draw_output(s, scene, before_text, g_settings.mode)) return false;
+    if (!draw_output(s, scene, before_text, mirror_area, g_settings.mode)) return false;
+    capture::save_pictures(dev9, mirror_area);
     frame++;
     /* The first frame, then every ten seconds, whatever the frame rate. */
     static DWORD last_report = 0;
@@ -1729,6 +2080,7 @@ HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETER
         g_scene.release9();
         g_before_text.release9();
     }
+    mirror::before_reset();
     mw::before_reset();
     return g_reset(dev, params);
 }
@@ -1850,6 +2202,7 @@ void install() {
     g_create9 = (Create9Fn)hook_code((void *)GetProcAddress(d3d9, "Direct3DCreate9"), (void *)create9_hook);
     if (!g_create9) return log_line("HDR output off: Direct3DCreate9 in d3d9.dll does not start with the hot-patch prologue.");
     mw::install();
+    mirror::install();
     if (g_settings.upgrade_scene) bloom::install();
     log_line("Waiting for the Direct3D 9 device.");
 }

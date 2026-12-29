@@ -16,6 +16,7 @@
 #include <d3dcompiler.h>
 #include <cstdint>
 #include <cstring>
+#include "shader_code.h"
 
 namespace rain_spray {
 
@@ -45,28 +46,9 @@ struct State {
 };
 inline State g_state;
 
-inline uint64_t hash_bytes(uint64_t hash, const void *data, size_t size) {
-    const unsigned char *bytes = (const unsigned char *)data;
-    for (size_t i = 0; i < size; i++) hash = (hash ^ bytes[i]) * 0x100000001b3ull;
-    return hash;
-}
-const uint64_t kHashStart = 0xcbf29ce484222325ull;
-
-/* Which of the particle shaders this is. The hash leaves out the comments in the bytecode. */
+/* Which of the particle shaders this is. */
 inline Shader identify(IDirect3DPixelShader9 *shader) {
-    DWORD code[1024];
-    UINT size = 0;
-    if (FAILED(shader->GetFunction(nullptr, &size)) || size > sizeof code || FAILED(shader->GetFunction(code, &size))) return Shader::Other;
-    uint64_t hash = kHashStart;
-    for (UINT i = 0; i < size / 4;) {
-        if ((code[i] & 0xffff) == D3DSIO_COMMENT) {
-            i += 1 + ((code[i] >> 16) & 0x7fff);
-            continue;
-        }
-        hash = hash_bytes(hash, &code[i], 4);
-        if (code[i++] == D3DPS_END()) break;
-    }
-    switch (hash) {
+    switch (shader_code::hash_of(shader)) {
     case 0xe516b180f09a8c9bull: return Shader::Plain;
     case 0x1d724dea000c6688ull: return Shader::Shadow;
     case 0x848315df57c2432full: return Shader::ShadowCompared;
@@ -104,9 +86,9 @@ inline Image image_of(IDirect3DBaseTexture9 *base) {
         if (splash_size || mist_size) {
             D3DLOCKED_RECT lock;
             if (SUCCEEDED(texture->LockRect(0, &lock, nullptr, D3DLOCK_READONLY))) {
-                uint64_t hash = kHashStart;
+                uint64_t hash = shader_code::kHashStart;
                 for (UINT row = 0; row < d.Height / 4; row++)
-                    hash = hash_bytes(hash, (const unsigned char *)lock.pBits + row * lock.Pitch, d.Width / 4 * 16);
+                    hash = shader_code::hash_bytes(hash, (const unsigned char *)lock.pBits + row * lock.Pitch, d.Width / 4 * 16);
                 texture->UnlockRect(0);
                 if (splash_size && hash == 0x2bf301ee366851baull) image = Image::Splash;
                 if (mist_size && hash == 0x93286b9d8a015374ull) image = Image::Mist;
